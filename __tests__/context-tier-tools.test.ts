@@ -159,6 +159,46 @@ describe("compression transaction dual archives", () => {
       .toBe("complete historical summary");
   });
 
+  it("consolidates an archived block through rewriteBlockIds and keeps the old summary retrievable", async () => {
+    const h = harness({ entries: [
+      entry("m1", "s", `first ${"a".repeat(1_000)}`),
+      entry("m2", "s", `second ${"b".repeat(1_000)}`),
+      entry("m3", "s", `third ${"c".repeat(1_000)}`),
+    ] });
+    for (const tool of [buildCompressTool(h.deps), buildCompressMessageTool(h.deps)]) {
+      expect(tool.args.content.items.properties.rewriteBlockIds.items).toEqual({ type: "string" });
+    }
+    const first = await buildCompressTool(h.deps).execute({
+      topic: "early work",
+      content: [{ startId: "m1", endId: "m2", summary: "OLD WORDING of the early work" }],
+    }, context()) as { output: string };
+    expect(first.output).toContain("b1");
+    const oldSummaryRef = h.getState().blockRegistry.get("b1")!.durableSummaryRef!;
+
+    const carried = await buildCompressTool(h.deps).execute({
+      topic: "all work",
+      content: [{ startId: "b1", endId: "m3", summary: "Consolidated account of all three steps",
+        rewriteBlockIds: ["b1"] }],
+    }, context()) as { output: string };
+    expect(carried.output).toContain("b2");
+    const parent = h.getState().blockRegistry.get("b2")!;
+    expect(parent.summaryText).toBe("Consolidated account of all three steps");
+    expect(parent.consumedBlockIds).toEqual(["b1"]);
+    expect(await loadCompressionSummary(h.store, parent.durableSummaryRef!, "s", "b2"))
+      .toBe("Consolidated account of all three steps");
+    // The superseded summary and every original are still in the archives.
+    expect(await loadCompressionSummary(h.store, oldSummaryRef, "s", "b1")).toBe("OLD WORDING of the early work");
+    expect((await loadCompressionSource(h.store, parent.durableSourceRef!, "s", "b2", ["m1", "m2", "m3"]))
+      .map(item => item.info.id)).toEqual(["m1", "m2", "m3"]);
+
+    const outside = await buildCompressMessageTool(h.deps).execute({
+      topic: "bad rewrite",
+      content: [{ messageId: "b2", topic: "bad rewrite", summary: "x", rewriteBlockIds: ["b1"] }],
+    }, context()) as { output: string };
+    expect(outside.output).toContain("not a compressed block inside the target");
+    expect(h.getState().blockRegistry.get("b2")!.active).toBe(true);
+  });
+
   it("rejects before persistence when no content store exists", async () => {
     const h = harness({ includeStore: false });
     const result = await buildCompressTool(h.deps).execute({

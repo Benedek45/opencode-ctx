@@ -116,7 +116,7 @@ export interface NudgeThresholds {
   /** Strong nudge / quality-trigger threshold. Default: 400_000. */
   upperThreshold: number | string;
   /** Safety cap as a percentage string ("80%") or a margin form ("95%:30000"
-   *  = the earlier of 95% of the window and 30k tokens of headroom). Default: "95%:30000". */
+   *  = the earlier of 95% of the window and 30k tokens of headroom). Default: "90%:30000", which keeps it below the default hard cap on every window size. */
   safetyCap: string;
   /** Observation-masking trigger threshold. Default: 150_000. */
   maskTriggerThreshold: number | string;

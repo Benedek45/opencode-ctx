@@ -339,7 +339,7 @@ describe("lazy dashboard session loading", () => {
 });
 
 describe("queued plugin history ownership", () => {
-  it("awaits owned history serialization before a same-session follow-up transform", async () => {
+  it("captures immutable histories and never gates either session's transforms on snapshot I/O", async () => {
     const { directory, store } = await setup();
     const sessionId = "owned-history";
     const persistence = new FilePersistence(directory);
@@ -351,36 +351,42 @@ describe("queued plugin history ownership", () => {
     const transform = hooks["experimental.chat.messages.transform"] as (
       input: { sessionID: string }, output: { messages: HostMessageEntry[] },
     ) => Promise<void>;
-    const shared = (store as unknown as { shared: { historyChain: Promise<void> } }).shared;
     let releaseHistory!: () => void;
     const historyGate = new Promise<void>(resolve => { releaseHistory = resolve; });
-    shared.historyChain = shared.historyChain.then(() => historyGate);
     let notifySaveQueued!: () => void;
     const saveQueued = new Promise<void>(resolve => { notifySaveQueued = resolve; });
-    const saveHistory = FilesystemContentStore.prototype.saveSessionHistory;
+    const prototype = FilesystemContentStore.prototype as unknown as {
+      saveSessionHistoryExclusive(history: { sessionId: string; json: string }): Promise<void>;
+    };
+    const saveHistory = prototype.saveSessionHistoryExclusive;
     const saved: SessionHistorySnapshot[] = [];
-    FilesystemContentStore.prototype.saveSessionHistory = async function (history) {
-      const pending = saveHistory.call(this, history);
-      if (history.sessionId === sessionId) notifySaveQueued();
-      await pending;
-      if (history.sessionId === sessionId) saved.push((await this.loadSessionHistory(sessionId))!);
+    prototype.saveSessionHistoryExclusive = async function (history) {
+      if (history.sessionId === sessionId) {
+        saved.push(JSON.parse(history.json));
+        notifySaveQueued();
+        await historyGate;
+      }
+      await saveHistory.call(this, history);
     };
     const workspaceRoot = process.env.WORKSPACES_ROOT;
     process.env.WORKSPACES_ROOT = directory;
     let first: Promise<void> | undefined;
     let second: Promise<void> | undefined;
+    let flushing: Promise<void> | undefined;
     try {
       const hostEntry = entry(sessionId, "First owned input");
       const expectedRaw = structuredClone([hostEntry]);
       const output = { messages: [hostEntry] };
       let firstFinished = false;
       first = transform({ sessionID: sessionId }, output).then(() => { firstFinished = true; });
-      await Promise.race([saveQueued, first.then(() => { throw new Error("Transform returned before queuing history"); })]);
+      await first;
+      flushing = store.flushSessionHistory(sessionId);
+      await saveQueued;
       const expectedProjected = structuredClone(output.messages);
       expect(expectedProjected).not.toEqual(expectedRaw);
 
-      // Mutate both the original host objects and the emitted projection while
-      // another store instance's shared history queue still owns the save gate.
+      // Neither original host mutations nor later coordinated transforms can
+      // mutate the already prepared immutable body blocked in disk I/O.
       hostEntry.info.time.created = 999;
       (hostEntry.parts[0] as { text: string }).text = "Mutated original input";
       (output.messages[0].parts[0] as { text: string }).text = "Mutated emitted projection";
@@ -388,14 +394,15 @@ describe("queued plugin history ownership", () => {
       const followUp = { messages: [entry(sessionId, "Second owned input")] };
       const expectedSecondRaw = structuredClone(followUp.messages);
       second = transform({ sessionID: sessionId }, followUp);
-      await new Promise<void>(resolve => setImmediate(resolve));
-      expect(firstFinished).toBe(false);
-      expect(followUp.messages).toEqual(expectedSecondRaw);
-      expect((await persistence.load(sessionId))?.stats.totalTurns).toBe(1);
-      expect(await store.loadSessionHistory(sessionId)).toBeUndefined();
+      await second;
+      expect(firstFinished).toBe(true);
+      expect((await persistence.load(sessionId))?.stats.totalTurns).toBe(2);
+      const other = { messages: [entry("other-session", "Independent")] };
+      await transform({ sessionID: "other-session" }, other);
+      expect((await store.loadSessionHistory("other-session"))?.rawEntries).toHaveLength(1);
 
       releaseHistory();
-      await Promise.all([first, second]);
+      await flushing;
       expect(saved).toHaveLength(2);
       expect(saved[0].rawEntries).toEqual(expectedRaw);
       expect(saved[0].projectedEntries).toEqual(expectedProjected);
@@ -409,8 +416,8 @@ describe("queued plugin history ownership", () => {
       expect((await persistence.load(sessionId))?.stats.totalTurns).toBe(2);
     } finally {
       releaseHistory();
-      await Promise.allSettled([first, second]);
-      FilesystemContentStore.prototype.saveSessionHistory = saveHistory;
+      await Promise.allSettled([first, second, flushing]);
+      prototype.saveSessionHistoryExclusive = saveHistory;
       if (workspaceRoot === undefined) delete process.env.WORKSPACES_ROOT;
       else process.env.WORKSPACES_ROOT = workspaceRoot;
     }

@@ -342,6 +342,7 @@ dialog .acts{justify-content:flex-end}
       const tier = block.status !== "active" ? "inactive / nested" : block.projectionTier === "cold" ? "cold" : "warm";
       head.append(node("span", tier, "tag " + (tier === "cold" ? "out" : "in")));
       head.append(node("span", num(block.sourceTokens) + " tok -> " + num(block.summaryTokens) + " tok", "grow"));
+      if (block.origin === "emergency") head.append(node("span", "EMERGENCY", "badge"));
       card.append(head);
       if (block.topic) card.append(node("div", block.topic, "meta"));
       if (block.sourceCount) card.append(node("div", block.sourceCount + " source messages", "meta"));

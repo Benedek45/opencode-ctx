@@ -133,11 +133,12 @@ export function buildDefaultConfig(sessionId: string): CoreConfig {
       lowerThreshold: 150_000,
       midSoftNudge: 250_000,
       upperThreshold: 400_000,
-      safetyCap: "95%:30000",
+      safetyCap: "90%:30000",
       maskTriggerThreshold: 150_000,
     },
     // Mechanical floor above the safety-cap nudge. Percentage so it scales to any
-    // window; per-provider/model overridable like the nudge thresholds.
+    // window; per-provider/model overridable like the nudge thresholds. The default
+    // safety cap is at most 90% of the window, so the last warning always comes first.
     hardCap: "92%",
     toolClasses: { ...DEFAULT_TOOL_CLASSES },
     modelContextLimit: 1_000_000,

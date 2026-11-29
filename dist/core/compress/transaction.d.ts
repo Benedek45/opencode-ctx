@@ -3,6 +3,8 @@ import type { NeutralMessage } from "../../types/neutral.js";
 import type { CompressionMode, CoreState, MessageCompressionEntry } from "../../types/state.js";
 import type { Tokenizer } from "../../services/tokenizer.js";
 export interface CompressionRequest {
+    /** Internal-only capability: never included in a model-facing tool schema. */
+    origin?: "emergency";
     mode: CompressionMode;
     topic: string;
     /** Optional source label retained for tool/UI display. */
@@ -14,6 +16,11 @@ export interface CompressionRequest {
     messageRef?: string;
     durableSourceRef?: string;
     durableSummaryRef?: string;
+    /**
+     * Blocks inside the target whose summaries this summary supersedes. They are
+     * consumed like any included block, but their text is not carried verbatim.
+     */
+    rewriteBlockIds?: string[];
 }
 export interface CompressionPlan {
     request: CompressionRequest;
@@ -33,7 +40,7 @@ export interface CompressionPlan {
 }
 export interface CompressionValidationError {
     index: number;
-    code: "missing-field" | "empty-field" | "missing-target" | "reversed-range" | "empty-range" | "recent-range" | "overlap" | "invalid-block-reference" | "insufficient-savings";
+    code: "missing-field" | "empty-field" | "missing-target" | "reversed-range" | "empty-range" | "recent-range" | "overlap" | "invalid-block-reference" | "insufficient-savings" | "partial-tool-lifecycle";
     message: string;
 }
 export type CompressionBatchPlanResult = {
@@ -63,9 +70,10 @@ export type ApplyCompressionBatchResult = {
     ok: false;
     errors: CompressionValidationError[];
 };
+export declare function protectedContent(messages: NeutralMessage[], config: CoreConfig): string[];
 /** Append mechanically protected source content to a model supplied summary. */
 export declare function appendProtectedContent(messages: NeutralMessage[], summary: string, config: CoreConfig): string;
-export declare function preserveIncludedBlockSummaries(summary: string, blockIds: string[], state: CoreState): {
+export declare function preserveIncludedBlockSummaries(summary: string, blockIds: string[], state: CoreState, rewriteBlockIds?: readonly string[]): {
     summary: string;
     invalidBlockIds: string[];
 };

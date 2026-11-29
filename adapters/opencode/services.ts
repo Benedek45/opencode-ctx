@@ -221,6 +221,7 @@ type SerializedState = Omit<CoreState,
   | "nearDupeDecisions"
   | "maskDecisions"
   | "hardCapDroppedIds"
+  | "silentHardCapDroppedIds"
   | "toolParameters"
   | "toolIdList"
   | "messageIds"
@@ -237,6 +238,8 @@ type SerializedState = Omit<CoreState,
   nearDupeDecisions: string[];
   maskDecisions: Array<[string, string]>;
   hardCapDroppedIds: string[];
+  /** Absent in state written before emergency blocks existed. */
+  silentHardCapDroppedIds?: string[];
   toolParameters: Array<[string, unknown]>;
   toolIdList: string[];
   messageIds: {
@@ -266,6 +269,7 @@ function serializeState(state: CoreState): SerializedState {
     nearDupeDecisions: Array.from(state.nearDupeDecisions),
     maskDecisions: Array.from(state.maskDecisions.entries()),
     hardCapDroppedIds: Array.from(state.hardCapDroppedIds),
+    silentHardCapDroppedIds: Array.from(state.silentHardCapDroppedIds),
     toolParameters: Array.from(state.toolParameters.entries()),
     toolIdList: state.toolIdList,
     messageIds: {
@@ -306,6 +310,10 @@ function deserializeState(raw: SerializedState): CoreState {
       nearDupeDecisions: new Set(raw.nearDupeDecisions ?? []),
       maskDecisions: new Map(raw.maskDecisions ?? []),
       hardCapDroppedIds: new Set(raw.hardCapDroppedIds ?? []),
+      // State without this field predates emergency blocks: every drop in it
+      // was silent. Later states list the still-unconverted silent ones.
+      silentHardCapDroppedIds: new Set((raw.silentHardCapDroppedIds ?? raw.hardCapDroppedIds ?? [])
+        .filter(id => (raw.hardCapDroppedIds ?? []).includes(id))),
       lastPruneCompressRuns: raw.lastPruneCompressRuns ?? 0,
       toolParameters: new Map(raw.toolParameters),
       toolIdList: raw.toolIdList ?? [],
@@ -329,6 +337,11 @@ function deserializeState(raw: SerializedState): CoreState {
       hasRecordedCacheBust: raw.hasRecordedCacheBust ?? (raw.lastCacheBustTurn ?? 0) > 0,
       lastCacheBustTurn: raw.lastCacheBustTurn ?? 0,
       tokenCalibration: raw.tokenCalibration ?? { ratio: 1.0, sampleCount: 0 },
+      ...(Array.isArray(raw.tokenCalibrationHistory) ? {
+        tokenCalibrationHistory: raw.tokenCalibrationHistory.filter(entry => entry
+          && typeof entry.modelKey === "string" && Number.isFinite(entry.ratio) && entry.ratio > 0
+          && Number.isSafeInteger(entry.sampleCount) && entry.sampleCount > 0),
+      } : {}),
       contextTokenMetrics: raw.contextTokenMetrics ?? {},
       runtimeConfig: raw.runtimeConfig ?? {},
       controlRevision: raw.controlRevision ?? 0,
@@ -338,7 +351,11 @@ function deserializeState(raw: SerializedState): CoreState {
       projectionEditCutIds: raw.projectionEditCutIds ?? [],
     };
     if (!raw.compressionIndex) state.compressionIndex = buildCompressionIndex(state);
-    for (const block of state.blockRegistry.values()) block.projectionTier ??= "warm";
+    for (const block of state.blockRegistry.values()) {
+      block.projectionTier ??= "warm";
+      // Optional marker is additive; absent historical blocks remain unmarked.
+      if (block.origin !== undefined && block.origin !== "emergency") throw new Error("invalid compression origin");
+    }
     return state;
   } catch {
     // Malformed state — return undefined so the adapter starts fresh

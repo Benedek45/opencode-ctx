@@ -63,7 +63,7 @@ export interface CtxPluginOptions {
   storagePath?: string;
   /** Pre-execution output-risk routing. Default: off. */
   routing?: { mode?: "off" | "advise" | "enforce" };
-  /** Durable raw/projected history and tool-output archive. Default: enabled. */
+  /** Latest session history checkpoints/listing. Mandatory compression/handoff archives are independent. Default: enabled. */
   contentStore?: { enabled?: boolean };
   /** Authenticated loopback control plane. Default: disabled. */
   controlServer?: {

@@ -13,6 +13,8 @@ export interface TemporaryBlockRetrieval {
 /** Metadata for a single compression block in the durable compression graph. */
 export interface BlockMetadata {
     blockId: string;
+    /** Absent on historical/model-written blocks. Never inferred from summary text. */
+    origin?: "emergency";
     runId: string;
     mode: CompressionMode;
     topic: string;
@@ -202,6 +204,12 @@ export interface CoreState {
      * turn by applyDecisions (set isIgnored) so the drop survives the host re-feed.
      */
     hardCapDroppedIds: Set<string>;
+    /**
+     * Subset of hardCapDroppedIds that an older version removed silently (no gap
+     * notice, no digest). Their conversion to emergency blocks starts COLD so it
+     * never grows the context; drops made by this version keep a visible digest.
+     */
+    silentHardCapDroppedIds: Set<string>;
     toolParameters: Map<string, unknown>;
     toolIdList: string[];
     messageIds: {
@@ -248,7 +256,21 @@ export interface CoreState {
         sampleCount: number;
         /** Canonical provider/model key this ratio was learned for. */
         modelKey?: string;
+        /**
+         * The ratio was measured by another session for this model, not by this one.
+         * It applies until this session's first provider report, which replaces it.
+         */
+        seeded?: boolean;
     };
+    /**
+     * Ratios this session learned for models it is not currently using, so that
+     * switching back to a model does not start from an uncorrected estimate.
+     */
+    tokenCalibrationHistory?: Array<{
+        modelKey: string;
+        ratio: number;
+        sampleCount: number;
+    }>;
     /**
      * Model-visible request metrics and the exact outbound sample awaiting the
      * provider's usage report. Derived target/removal values are never persisted.

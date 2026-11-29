@@ -32,13 +32,13 @@
 //   never throw and empty the turn. See config.ts:isInternalModel().
 import { cloneCoreState } from "../../types/state.js";
 import { CalibratedTokenizer } from "../../services/tokenizer.js";
-import { toNeutral, advanceTurnBasis, applyNeutral, cloneHostEntries, completedToolOutputs, stripForeignProviderMetadata } from "./map.js";
+import { toNeutral, advanceTurnBasis, applyNeutral, cloneHostEntries, stripForeignProviderMetadata } from "./map.js";
 import { AnthropicTokenizer, buildServices, loadOrCreateState } from "./services.js";
 import { buildCoreConfig, extractPluginOptions, isInternalModel, validateRuntimeConfig, validateSessionCache, validateSummaryWorker } from "./config.js";
 import { createOpenCodeSummarizer, isSummaryWorkerSession } from "./summary-worker.js";
 import { ProactiveCompressionScheduler } from "./proactive-compression.js";
 import { planCompressionCandidates } from "../../core/compress/eligibility.js";
-import { buildCompressMessageTool, buildCompressTool, buildCompressionArchiveReleaseTool, buildCompressionArchiveRetrieveTool, buildCompressionArchiveSearchTool, buildCompressionStatusTool, buildContextTierUpdateTool, commitWorkerCompression, projectedCompressionMessages, } from "./tool.js";
+import { buildCompressMessageTool, buildCompressTool, buildCompressionArchiveReleaseTool, buildCompressionArchiveRetrieveTool, buildCompressionArchiveSearchTool, buildCompressionStatusTool, buildContextTierUpdateTool, commitWorkerCompression, commitEmergencyCompression, projectedCompressionMessages, } from "./tool.js";
 import { dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { chmod, mkdir, rename, writeFile } from "node:fs/promises";
@@ -63,6 +63,7 @@ import { safePathSegment } from "../../core/paths.js";
 import { RevisionConflictError, } from "./control-server.js";
 import { materializeOffloadRequests, restoreFailedOffloadOutputs } from "./offload-writer.js";
 import { offloadCleanupScheduler } from "./offload-cleanup.js";
+import { CalibrationPriors, calibrationPriorsFile } from "./calibration-priors.js";
 import { sharedSessionCoordinator } from "./session-coordinator.js";
 import { SessionCache } from "./session-cache.js";
 import { SessionOwners } from "./session-owners.js";
@@ -103,6 +104,32 @@ const systemKnowledgeByStorageRoot = new Map();
 // conservative first-request system/tool-framing estimate until the read-only
 // system hook replaces it with a model-specific measured value.
 const UNKNOWN_SYSTEM_PROMPT_RESERVE = 32_000;
+const calibrationPriorsByStorageRoot = new Map();
+const CALIBRATION_HISTORY_LIMIT = 8;
+/**
+ * Calibration to start a model with: this session's own earlier measurement,
+ * else what another session measured for the model, else no correction.
+ * The outgoing model's measurement is remembered for a later switch back.
+ */
+function switchCalibration(state, nextKey, priors) {
+    const current = state.tokenCalibration;
+    let history = (state.tokenCalibrationHistory ?? []).filter(entry => entry.modelKey !== current.modelKey);
+    if (current.modelKey && current.modelKey !== nextKey && current.sampleCount > 0 && !current.seeded) {
+        history.push({ modelKey: current.modelKey, ratio: current.ratio, sampleCount: current.sampleCount });
+    }
+    const remembered = history.find(entry => entry.modelKey === nextKey);
+    history = history.filter(entry => entry.modelKey !== nextKey).slice(-CALIBRATION_HISTORY_LIMIT);
+    if (history.length)
+        state.tokenCalibrationHistory = history;
+    else
+        delete state.tokenCalibrationHistory;
+    if (remembered)
+        return { ratio: remembered.ratio, sampleCount: remembered.sampleCount, modelKey: nextKey };
+    const prior = priors.get(nextKey);
+    return prior === undefined
+        ? { ratio: 1, sampleCount: 0, modelKey: nextKey }
+        : { ratio: prior, sampleCount: 1, modelKey: nextKey, seeded: true };
+}
 function sharedSystemKnowledge(storageRoot) {
     let knowledge = systemKnowledgeByStorageRoot.get(storageRoot);
     if (!knowledge) {
@@ -128,6 +155,13 @@ export async function CtxPlugin(_input, options) {
     const services = await buildServices(pluginOptions.storagePath, pluginOptions.tokenizer ?? "auto");
     const { tokenizer, tokenizerFor, persistence, logger, contentStore } = services;
     const contentStoreEnabled = pluginOptions.contentStore?.enabled !== false;
+    // Never attach migration work to a model request or plugin setup.
+    const cleanupTimer = setTimeout(() => {
+        void contentStore.purgeLegacyArchives()
+            .then(report => logger.info(`ctx: legacy archive cleanup ${JSON.stringify(report)}`))
+            .catch(error => logger.warn("ctx: legacy archive cleanup failed; will retry on next startup", error));
+    }, 100);
+    cleanupTimer.unref?.();
     const configuredRoutingMode = pluginOptions.routing?.mode;
     const routingMode = configuredRoutingMode === "advise" || configuredRoutingMode === "enforce"
         ? configuredRoutingMode
@@ -143,6 +177,11 @@ export async function CtxPlugin(_input, options) {
     }
     const owners = sessionOwners;
     const { prompts: systemPrompts, contextLimits, models: systemModels } = sharedSystemKnowledge(services.storageRoot);
+    let calibrationPriors = calibrationPriorsByStorageRoot.get(services.storageRoot);
+    if (!calibrationPriors) {
+        calibrationPriors = new CalibrationPriors(calibrationPriorsFile(services.storageRoot), Date.now, error => logger.debug(`ctx: calibration priors unavailable: ${String(error)}`));
+        calibrationPriorsByStorageRoot.set(services.storageRoot, calibrationPriors);
+    }
     let sessionCache = sessionCachesByStorageRoot.get(services.storageRoot);
     if (!sessionCache) {
         let warnedStatus = false;
@@ -197,6 +236,24 @@ export async function CtxPlugin(_input, options) {
         sessionCache.constrain(validateSessionCache(pluginOptions.sessionCache));
     const cache = sessionCache;
     const sessions = cache.sessions;
+    async function saveLatestSessionHistory(store, enabled, log, data, directory) {
+        if (!enabled)
+            return;
+        const sessionId = data.state.sessionId;
+        store.scheduleSessionHistory(sessionId, () => cache.run(sessionId, async () => {
+            const latest = sessions.get(sessionId);
+            if (!latest)
+                return undefined;
+            // Serialize synchronously while the coordinator owns the borrowed arrays.
+            // Only immutable JSON and bounded metadata leave this critical section.
+            return store.prepareSessionHistory({
+                version: 1, sessionId, rawEntries: latest.rawEntries,
+                projectedEntries: latest.projectedEntries, updatedAt: latest.updatedAt,
+                stateVersion: persistedStateVersion(latest.state),
+                summary: { revision: latest.state.controlRevision, ...(directory ? { workspace: directory } : {}) },
+            });
+        }), error => log.warn("ctx: background history checkpoint failed; will retry", error));
+    }
     const controlService = sharedControlService(services.storageRoot);
     // Headless/test hosts without a project directory have one explicit
     // storage-root scope; real OpenCode supplies its project directory.
@@ -301,7 +358,7 @@ export async function CtxPlugin(_input, options) {
         const initialKey = modelKey(initialIdentity);
         state.modelContextLimit = config.modelContextLimit;
         if (state.tokenCalibration.modelKey !== initialKey) {
-            state.tokenCalibration = { ratio: 1, sampleCount: 0, modelKey: initialKey };
+            state.tokenCalibration = switchCalibration(state, initialKey, calibrationPriors);
             state.contextTokenMetrics = { modelKey: initialKey };
         }
         const data = {
@@ -389,13 +446,13 @@ export async function CtxPlugin(_input, options) {
                 warnedAnthropicFallback = true;
                 logger.warn("ctx: @anthropic-ai/tokenizer unavailable; Claude token counts use calibrated char estimates");
             }
-            data.state.tokenCalibration = { ratio: 1, sampleCount: 0, modelKey: nextKey };
+            data.state.tokenCalibration = switchCalibration(data.state, nextKey, calibrationPriors);
             data.state.contextTokenMetrics = { modelKey: nextKey };
             const knownSystemPrompt = systemPrompts.get(data.state.sessionId);
             data.baseSystemPromptTokens = knownSystemPrompt !== undefined
                 ? knownSystemPrompt.reduce((sum, text) => sum + data.tokenizer.countTokens(text), 0)
                 : UNKNOWN_SYSTEM_PROMPT_RESERVE;
-            data.state.systemPromptTokens = data.baseSystemPromptTokens;
+            data.state.systemPromptTokens = Math.ceil(data.baseSystemPromptTokens * data.state.tokenCalibration.ratio);
         }
         const nextLimit = contextLimit && contextLimit > 0 ? contextLimit : data.config.modelContextLimit;
         if (changed || data.config.modelContextLimit !== nextLimit) {
@@ -434,11 +491,15 @@ export async function CtxPlugin(_input, options) {
             const sample = Math.max(0.1, Math.min(10, actual / pending.baseEstimatedTokens));
             const prior = data.state.tokenCalibration;
             const alpha = 0.2;
+            // A seeded ratio is another session's measurement: this session's first
+            // own report replaces it instead of being averaged into it.
+            const measured = prior.sampleCount > 0 && !prior.seeded;
             data.state.tokenCalibration = {
-                ratio: prior.sampleCount > 0 ? alpha * sample + (1 - alpha) * prior.ratio : sample,
-                sampleCount: prior.sampleCount + 1,
+                ratio: measured ? alpha * sample + (1 - alpha) * prior.ratio : sample,
+                sampleCount: measured ? prior.sampleCount + 1 : 1,
                 modelKey: pending.modelKey,
             };
+            calibrationPriors.record(pending.modelKey, data.state.tokenCalibration.ratio, data.state.tokenCalibration.sampleCount, pending.baseEstimatedTokens);
             const systemTokens = Math.ceil(data.baseSystemPromptTokens * data.state.tokenCalibration.ratio);
             data.config.systemPromptTokens = systemTokens;
             data.state.systemPromptTokens = systemTokens;
@@ -614,7 +675,6 @@ export async function CtxPlugin(_input, options) {
         // Capture the exact host re-feed before context-manager hydrates any durable originals.
         data.rawEntries = cloneHostEntries(entries);
         advanceTurnBasis(data.rawEntries, data.state);
-        await archiveHostRefeed(contentStore, contentStoreEnabled, logger, sessionId, data.rawEntries);
         if (contentStoreEnabled) {
             const composed = composeRecoveryEntries(entries, data.importedSeed);
             const hydrated = await hydrateRestoredBlockEntries(composed, data.state, contentStore, logger);
@@ -653,17 +713,46 @@ export async function CtxPlugin(_input, options) {
             logger.debug(`[ctx-telemetry] ${JSON.stringify(event)}`);
         };
         // Run the pipeline
-        const pipelineResult = runPipeline({
+        // Preview on a clone: archives must commit before an emergency digest can
+        // claim durable recovery. No preview telemetry or offload I/O is published.
+        const previewEvents = [];
+        // Converting silently dropped legacy runs writes two archives per run, and
+        // each write republishes the content index. Wait until the one-time legacy
+        // purge has shrunk that index; the runs stay exactly as hidden as before.
+        const deferSilentEmergency = !contentStore.legacyPurgeComplete;
+        let pipelineResult = runPipeline({
             messages: neutralMessages,
-            state: data.state,
+            state: cloneCoreState(data.state),
             config: data.config,
             nowMs: Date.now(),
             injectContextStatus: true,
+            deferSilentEmergency,
         }, {
             tokenizer: data.tokenizer,
             workspaceDir: resolveWorkspaceDir(sessionId),
-            telemetry,
+            telemetry: event => previewEvents.push(event),
         });
+        let emergencyCommitted = false;
+        if (pipelineResult.emergencyRequests.length > 0) {
+            try {
+                emergencyCommitted = await commitEmergencyCompression(compressToolDeps, sessionId, neutralMessages, data.recoveryEntries, pipelineResult.emergencyRequests);
+            }
+            catch (err) {
+                logger.warn("ctx: emergency conversion failed; delivering visible gaps and retrying next request", err);
+            }
+        }
+        if (emergencyCommitted) {
+            // Only this pass advances counters/escalation/anchors. The preview state
+            // (including tool masks and temporary bare-drop decisions) was discarded.
+            pipelineResult = runPipeline({
+                messages: neutralMessages, state: data.state, config: data.config,
+                nowMs: Date.now(), injectContextStatus: true, deferSilentEmergency,
+            }, { tokenizer: data.tokenizer, workspaceDir: resolveWorkspaceDir(sessionId), telemetry });
+        }
+        else {
+            for (const event of previewEvents)
+                telemetry(event);
+        }
         // Record savings for observability (only when something was actually saved).
         if (pipelineResult.savedThisRun > 0) {
             logger.info(`ctx: saved ${pipelineResult.savedThisRun} tokens this turn ` +
@@ -685,9 +774,16 @@ export async function CtxPlugin(_input, options) {
         // Pending requests are fulfilled only by explicit opt-in idle workers;
         // otherwise retain the existing model-driven/mechanical fallback behavior.
         if (pipelineResult.compressRequests.length > 0) {
+            // The same requests are recomputed on every model request; report a change, not each repeat.
+            const changed = data.pendingCompressRequests.length !== pipelineResult.compressRequests.length;
             data.pendingCompressRequests = pipelineResult.compressRequests;
-            logger.info(`ctx: ${pipelineResult.compressRequests.length} compress request(s) queued ` +
-                (proactiveScheduler ? `(opt-in idle summary worker)` : `(model-driven only; opencode v1 uses mechanical fallback)`));
+            if (changed) {
+                const count = pipelineResult.compressRequests.length;
+                if (proactiveScheduler)
+                    logger.info(`ctx: ${count} compress request(s) queued for the idle summary worker`);
+                else
+                    logger.debug(`ctx: ${count} compress request(s) pending; no summary worker is configured, so the model is nudged instead`);
+            }
         }
         else if (!data.config.automation.modelCompression) {
             data.pendingCompressRequests = [];
@@ -1683,66 +1779,6 @@ function resolveWorkspaceDir(_sessionId) {
 function resolveOffloadSessionDir(sessionId) {
     return join(resolveWorkspaceDir(sessionId), ".ctx-offload", safePathSegment(sessionId));
 }
-async function archiveHostRefeed(store, enabled, logger, sessionId, entries) {
-    if (!enabled)
-        return;
-    const projectId = projectIdFromEntries(entries);
-    const requests = [];
-    for (const entry of entries) {
-        const data = JSON.stringify(entry);
-        requests.push({
-            what: `raw message ${entry.info.id}`,
-            request: {
-                data,
-                metadata: {
-                    sessionId,
-                    projectId,
-                    source: "opencode",
-                    kind: "history-message",
-                    label: `${entry.info.role}:${entry.info.id}`,
-                },
-                id: `message-${contentHash(`${sessionId}\0${entry.info.id}\0${data}`)}`,
-            },
-        });
-    }
-    for (const toolOutput of completedToolOutputs(entries)) {
-        requests.push({
-            what: `tool output ${toolOutput.callId}`,
-            request: {
-                data: toolOutput.output,
-                metadata: {
-                    sessionId,
-                    projectId,
-                    source: toolOutput.tool,
-                    kind: "tool-output",
-                    callId: toolOutput.callId,
-                    label: `${toolOutput.title} (${toolOutput.messageId})`,
-                },
-                id: `tool-${contentHash(`${sessionId}\0${toolOutput.callId}`)}`,
-            },
-        });
-    }
-    // One index publication per re-feed: the shared index spans every session,
-    // so per-record publication turned a long first re-feed (e.g. a session
-    // migrated to a new host shape) into minutes of index rewrites.
-    if (store.writeMany) {
-        try {
-            await store.writeMany(requests.map(item => item.request));
-            return;
-        }
-        catch (err) {
-            logger.warn(`ctx: batched archive of ${requests.length} raw records failed; retrying individually`, err);
-        }
-    }
-    for (const { request, what } of requests) {
-        try {
-            await store.write(request);
-        }
-        catch (err) {
-            logger.warn(`ctx: failed to archive ${what}`, err);
-        }
-    }
-}
 async function hydrateRestoredBlockEntries(entries, state, store, logger, onlyMessageIds) {
     const restored = [...state.blockRegistry.values()].filter(block => block.deactivatedByUser && !block.active && block.durableSourceRef
         && (onlyMessageIds === undefined
@@ -1809,26 +1845,6 @@ async function ensureSummaryArchives(data, store, persistence, logger) {
             catch { /* best-effort orphan cleanup */ }
         }
         logger.warn("ctx: failed to persist summary archive references; keeping blocks warm", err);
-    }
-}
-async function saveLatestSessionHistory(store, enabled, logger, data, workspace) {
-    if (!enabled)
-        return;
-    try {
-        // Callers await this save under the session coordinator. These histories are
-        // already owned snapshots; cloning them again doubles the serialization peak.
-        await store.saveSessionHistory({
-            version: 1,
-            sessionId: data.state.sessionId,
-            rawEntries: data.rawEntries,
-            projectedEntries: data.projectedEntries,
-            updatedAt: data.updatedAt,
-            stateVersion: persistedStateVersion(data.state),
-            summary: { revision: data.state.controlRevision, ...(workspace ? { workspace } : {}) },
-        });
-    }
-    catch (err) {
-        logger.warn("ctx: failed to save latest session history", err);
     }
 }
 function persistedStateVersion(state) {
@@ -1958,6 +1974,7 @@ function buildControlInventory(data, tokenizer, view) {
         const active = (block.active ?? !block.consumed) && !block.consumed;
         return {
             blockId: block.blockId,
+            ...(block.origin ? { origin: block.origin } : {}),
             status: active ? "active" : block.deactivatedByUser ? "restored" : "nested",
             projectionTier: block.projectionTier ?? "warm",
             topic: block.topic.slice(0, 512),

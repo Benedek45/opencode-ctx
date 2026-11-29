@@ -1,9 +1,10 @@
 import { estimateMessageTokens } from "../tokens.js";
 import { appendProtectedContent, compressionRequestAges, isRecent, preserveIncludedBlockSummaries, } from "./transaction.js";
+const MAX_REPORTED_CANDIDATES = 3;
 /**
  * Supply the complete visible conversation, not a selected suffix: request ages
  * deliberately use exactly the transaction validator's full-input basis.
- * Returns at most three oldest stable contiguous ranges. Source estimates exclude
+ * Returns at most three stable contiguous ranges, largest first. Source estimates exclude
  * hidden originals; validation still uses its historical block source accounting.
  * A real summary must be preflighted again: its size and retained facts can fail
  * the savings gate even when this minimal-summary estimate passes.
@@ -36,6 +37,7 @@ export function planCompressionCandidates(messages, state, config, tokenizer) {
                 calls.set(part.callId, (calls.get(part.callId) ?? 0) + 1);
             }
     }
+    const accepted = [];
     let run = [];
     let sourceTokens = 0;
     let validationSourceTokens = 0;
@@ -48,9 +50,8 @@ export function planCompressionCandidates(messages, state, config, tokenizer) {
         const blockIds = [...new Set(run.flatMap(message => message.parts.flatMap(part => part.type === "summary-block" ? [part.blockId] : [])))];
         const preserved = preserveIncludedBlockSummaries(appendProtectedContent(run, "S", config), blockIds, state);
         if (!preserved.invalidBlockIds.length
-            && Math.min(sourceTokens, validationSourceTokens) - tokenizer.countTokens(preserved.summary) >= (config.summarization.minNetSavingsTokens ?? 0)
-            && report.candidates.length < 3) {
-            report.candidates.push({ startRef: run[0].ref, endRef: run.at(-1).ref,
+            && Math.min(sourceTokens, validationSourceTokens) - tokenizer.countTokens(preserved.summary) >= (config.summarization.minNetSavingsTokens ?? 0)) {
+            accepted.push({ startRef: run[0].ref, endRef: run.at(-1).ref,
                 messageIds: run.map(message => message.id), sourceTokens });
         }
         run = [];
@@ -101,6 +102,11 @@ export function planCompressionCandidates(messages, state, config, tokenizer) {
         validationSourceTokens += block?.sourceTokens ?? tokens;
     }
     flush();
+    // Largest first: offering the oldest ranges regardless of size can advertise a
+    // few hundred tokens while most of the eligible context goes unmentioned.
+    // The sort is stable, so equal ranges keep conversation order.
+    report.totalCandidates = accepted.length;
+    report.candidates = [...accepted].sort((a, b) => b.sourceTokens - a.sourceTokens).slice(0, MAX_REPORTED_CANDIDATES);
     if (!report.candidates.length)
         report.reason = !config.automation.modelCompression ? "compression-disabled"
             : hadEligible ? "insufficient-estimate" : report.protectedTokens > 0 ? "protectedcontent" : "noeligible";

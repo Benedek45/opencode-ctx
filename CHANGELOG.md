@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.0.3
+
+- Suggest the three largest compressible ranges instead of the first three in
+  conversation order, and say how many more exist.
+- Expand each `(bN)` placeholder of an included block once. Later mentions of
+  the same block become the bare id, so a summary no longer contains the block
+  twice.
+- Add `rewriteBlockIds` to `compress` and `compress_message` items: a new summary
+  can replace the summaries of blocks inside its target. The old summaries and
+  all originals stay archived and return when the new block is decompressed.
+- Keep token calibration across model switches: a session restores its earlier
+  measurement for a model, and new sessions start from the last measured ratio
+  for that model (`ctx-calibration.json`) until their own first sample arrives.
+- Lower the default `nudges.safetyCap` from `95%:30000` to `90%:30000` so the
+  last warning always comes before the 92% hard cap.
+- Log pending compression requests only when their count changes.
+- Stop writing the per-message and per-tool-output archive, which nothing read.
+  On startup a background, resumable cleanup removes those records (indexed, or
+  identified by their own metadata when a past lost update left them unindexed)
+  and reclaims abandoned `.pending` markers. Compression archives, handoff seeds
+  and unknown files are never touched. The content index is written compactly.
+- Store only what cannot be rebuilt in each V2 part's recovery payload. Tool
+  inputs and outputs are referenced from the host part, not copied; media and
+  opaque parts keep their full payload. Older snapshots still load.
+- Write a session's history checkpoint shortly after the request, not during
+  it, one session at a time and only when the content changed. A large chat no
+  longer delays its own requests or other chats.
+- Turn hard-cap removals into restorable emergency blocks. The cap now removes
+  the oldest contiguous spans, archives the originals, and shows a mechanical
+  digest (user text, tools, files) that says no model summary exists;
+  `/ctx-decompress` restores a span. If the archive cannot be written, a gap
+  notice is shown and the next request retries. Messages that earlier versions
+  dropped silently are converted on a later request as cold catalog entries.
+
 ## 1.0.2
 
 - Documentation only: publish aggregate results of a conversation-recall

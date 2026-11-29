@@ -49,6 +49,51 @@ function conversation(): V2Message[] {
 }
 
 describe("opencode v2 context mapping", () => {
+  it("stores large tool text once and recovers exact result-message shape without a live stash", () => {
+    const output = "large output\n".repeat(80_000);
+    const call = { type: "tool-call", id: "c", name: "read", input: { path: "/file" }, providerMetadata: { x: "call" } };
+    const result = { type: "tool-result", id: "c", name: "read", result: { type: "text", value: output }, providerMetadata: { x: "result" } };
+    const source = [msg({ id: A1, role: "assistant", content: [call] }),
+      msg({ role: "tool", content: [result], metadata: { transport: "retained" } })];
+    const plan = contextToHost(source, { sessionID: "s" });
+    const serialized = JSON.stringify(plan.entries);
+    expect(serialized.length).toBeLessThan(JSON.stringify(output).length + 3000);
+    expect(JSON.stringify(contextFromHost(JSON.parse(serialized), contextToHost([], { sessionID: "s" })))).toBe(JSON.stringify(source));
+  });
+
+  for (const shape of [
+    { type: "text", value: "abc\nxyz" },
+    { type: "json", value: { big: 'escape " \n unicode ✓', number: 42 } },
+    { type: "content", value: [{ type: "text", text: "first" }, { type: "text", text: "second" }, { type: "file", uri: "file:///a", mime: "image/png" }] },
+    { type: "error", value: { error: { message: "failure", code: 12 } } },
+  ]) it(`round-trips ${shape.type} tool results and rewritten input/output through compact archives`, () => {
+    const result = { type: "tool-result", id: "c", name: "read", result: shape, providerMetadata: { retained: true } };
+    const plan = contextToHost([msg({ id: A1, role: "assistant", content: [
+      { type: "reasoning", text: "private thought", signature: "signed", encrypted: "opaque" },
+      { type: "tool-call", id: "c", name: "read", input: "raw input", providerMetadata: { retained: true } },
+      result, { type: "effort", value: "high" }, { type: "text", text: "done", id: "t" },
+    ] })], { sessionID: "s" });
+    const entries = JSON.parse(JSON.stringify(plan.entries));
+    const fresh = contextToHost([], { sessionID: "s" });
+    expect(contextFromHost(entries, fresh)[0].content).toEqual(contextFromHost(entries, plan)[0].content);
+    const tool = entries[0].parts.find((part: HostToolPart) => part.type === "tool");
+    tool.state.input = { replaced: true };
+    if (tool.state.status === "error") tool.state.error = "replacement"; else tool.state.output = "replacement";
+    expect(contextFromHost(entries, fresh)[0].content).toEqual(contextFromHost(entries, plan)[0].content);
+  });
+
+  it("still reconstructs legacy full-payload tool archives", () => {
+    const source = conversation();
+    const plan = contextToHost(source, { sessionID: "s" });
+    const entries = JSON.parse(JSON.stringify(plan.entries));
+    for (const entry of entries) for (const part of entry.parts) {
+      const payload = plan.stash.get(part.id);
+      if (payload) part.ctxV2 = { version: 1, payload: JSON.parse(JSON.stringify(payload)) };
+    }
+    expect(contextFromHost(entries, contextToHost([], { sessionID: "s" })).flatMap(message => message.content))
+      .toEqual(source.filter(message => message.role !== "system").flatMap(message => message.content));
+  });
+
   it("archives opaque parts without counting base64 as model text, prefers live stash and rejects legacy missing payloads", () => {
     const media = { type: "media", media: { source: { type: "base64", data: "YQ==".repeat(10_000) } } };
     const plan = contextToHost([msg({ id: U1, role: "user", content: [{ type: "text", text: "hello" }, media] })], { sessionID: "ses_1" });

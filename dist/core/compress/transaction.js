@@ -73,7 +73,7 @@ function extractPaths(value, key = "", seen = new Set()) {
         return value.flatMap(item => extractPaths(item, key, seen));
     return Object.entries(value).flatMap(([childKey, child]) => extractPaths(child, childKey, seen));
 }
-function protectedContent(messages, config) {
+export function protectedContent(messages, config) {
     const result = [];
     const summarization = config.summarization;
     for (const message of messages) {
@@ -101,24 +101,42 @@ export function appendProtectedContent(messages, summary, config) {
     const preserved = protectedContent(messages, config);
     return preserved.length ? `${summary}\n\n${preserved.join("\n\n")}` : summary;
 }
-export function preserveIncludedBlockSummaries(summary, blockIds, state) {
+export function preserveIncludedBlockSummaries(summary, blockIds, state, rewriteBlockIds = []) {
     const included = new Set(blockIds);
+    const rewritten = new Set(rewriteBlockIds);
     const referenced = [...summary.matchAll(/\((b\d+)\)/g)].map(match => match[1]);
     const invalidBlockIds = [...new Set(referenced.filter(blockId => !included.has(blockId)))];
-    let expanded = summary;
-    for (const blockId of blockIds) {
+    const preservedFor = (blockId) => {
         const block = state.blockRegistry.get(blockId);
-        if (!block)
+        return block ? `### Preserved ${blockId}\n${block.summaryText ?? ""}` : undefined;
+    };
+    // One pass over the model's own text: the first placeholder of an included block
+    // expands, any later mention becomes the bare id, and inserted bodies are never
+    // rescanned. Repeating a block's whole summary per mention only wastes context.
+    const placed = new Set();
+    let expanded = summary.replace(/\((b\d+)\)/g, (match, blockId) => {
+        if (!included.has(blockId))
+            return match;
+        if (rewritten.has(blockId) || placed.has(blockId))
+            return blockId;
+        const preserved = preservedFor(blockId);
+        if (preserved === undefined)
+            return match;
+        placed.add(blockId);
+        return preserved;
+    });
+    for (const blockId of blockIds) {
+        if (rewritten.has(blockId) || placed.has(blockId))
             continue;
-        const body = block.summaryText ?? "";
-        const placeholder = `(${blockId})`;
-        const preserved = `### Preserved ${blockId}\n${body}`;
-        if (expanded.includes(placeholder)) {
-            expanded = expanded.split(placeholder).join(preserved);
-        }
-        else {
-            expanded = `${expanded}\n\n${preserved}`;
-        }
+        // An emergency digest is explicitly NOT a model summary. Allow a later
+        // model to replace it; `(bN)` still requests exact retention when desired.
+        if (state.blockRegistry.get(blockId)?.origin === "emergency")
+            continue;
+        const preserved = preservedFor(blockId);
+        if (preserved === undefined)
+            continue;
+        placed.add(blockId);
+        expanded = `${expanded}\n\n${preserved}`;
     }
     return { summary: expanded, invalidBlockIds };
 }
@@ -226,7 +244,7 @@ export function planCompressionBatch(input) {
                 if (startIndex > endIndex)
                     errors.push({ index, code: "reversed-range", message: "range start follows range end" });
                 else
-                    selected = messages.slice(startIndex, endIndex + 1).filter(message => !message.isIgnored || message.isSummary);
+                    selected = messages.slice(startIndex, endIndex + 1).filter(message => request.origin === "emergency" || !message.isIgnored || message.isSummary);
             }
         }
         else {
@@ -244,7 +262,7 @@ export function planCompressionBatch(input) {
         if (selected.length === 0 && !errors.some(error => error.index === index)) {
             errors.push({ index, code: "empty-range", message: "target resolves to no messages" });
         }
-        if (selected.length && isRecent(selected, config.compressionRecencyRequests, ages)) {
+        if (request.origin !== "emergency" && selected.length && isRecent(selected, config.compressionRecencyRequests, ages)) {
             errors.push({ index, code: "recent-range", message: `target intersects the last ${config.compressionRecencyRequests} model requests (compression recency guard)` });
         }
         const consumedBlockIds = [...new Set(selected.map(blockFromMessage).filter((id) => Boolean(id)))];
@@ -265,17 +283,54 @@ export function planCompressionBatch(input) {
             }
         }
         const effective = [...new Set(effectiveMessageIds)];
+        if (request.origin === "emergency") {
+            const activeIndex = buildCompressionIndex(state);
+            if (selected.some(m => m.isSummary || activeIndex.has(m.id))) {
+                errors.push({ index, code: "overlap", message: "emergency span intersects an existing compression block" });
+            }
+            const selectedIds = new Set(directMessageIds);
+            const selectedCalls = new Set(toolIds(selected));
+            if (selected.some(m => m.parts.some(p => p.type === "tool" && (p.status === "pending" || p.status === "running")))
+                || messages.some(m => !selectedIds.has(m.id) && m.parts.some(p => p.type === "tool" && selectedCalls.has(p.callId)))) {
+                errors.push({ index, code: "partial-tool-lifecycle", message: "emergency span would split an incomplete or shared tool lifecycle" });
+            }
+        }
         if (effective.some(id => occupied.has(id)))
             errors.push({ index, code: "overlap", message: "batch targets overlap" });
         effective.forEach(id => occupied.add(id));
-        const preserved = protectedContent(selected, config);
+        // Mechanical digests already preserve bounded users and all mandatory content.
+        // Do not interpret historical `(bN)` strings as model-authored placeholders.
+        const preserved = request.origin === "emergency" ? [] : protectedContent(selected, config);
         const summaryWithProtected = preserved.length ? `${request.summary}\n\n${preserved.join("\n\n")}` : request.summary;
-        const nested = preserveIncludedBlockSummaries(summaryWithProtected, consumedBlockIds, state);
+        // Model-supplied: accept only string ids naming blocks inside this target whose
+        // current summary is archived, so the superseded text stays retrievable.
+        const requestedRewrites = request.rewriteBlockIds ?? [];
+        const rewriteBlockIds = [];
+        if (!Array.isArray(requestedRewrites) || requestedRewrites.some(id => typeof id !== "string")) {
+            errors.push({ index, code: "invalid-block-reference", message: "rewriteBlockIds must be an array of block ids" });
+        }
+        else {
+            for (const blockId of new Set(requestedRewrites)) {
+                if (!consumedBlockIds.includes(blockId)) {
+                    errors.push({ index, code: "invalid-block-reference",
+                        message: `rewriteBlockIds names ${blockId}, which is not a compressed block inside the target` });
+                }
+                else if (!state.blockRegistry.get(blockId)?.durableSummaryRef) {
+                    errors.push({ index, code: "invalid-block-reference",
+                        message: `${blockId} cannot be rewritten: its current summary is not archived` });
+                }
+                else
+                    rewriteBlockIds.push(blockId);
+            }
+        }
+        const nested = request.origin === "emergency"
+            ? { summary: summaryWithProtected, invalidBlockIds: [] }
+            : preserveIncludedBlockSummaries(summaryWithProtected, consumedBlockIds, state, rewriteBlockIds);
         if (nested.invalidBlockIds.length > 0) {
             errors.push({
                 index,
                 code: "invalid-block-reference",
-                message: `summary references block(s) outside the target: ${nested.invalidBlockIds.join(", ")}`,
+                message: `summary references block(s) outside the target: ${nested.invalidBlockIds.join(", ")}. A block id in parentheses is a placeholder; to only mention a block, write its id without parentheses`,
             });
         }
         const finalSummary = nested.summary;
@@ -286,7 +341,7 @@ export function planCompressionBatch(input) {
         }, 0);
         const summaryTokens = tokenizer.countTokens(finalSummary);
         const netTokens = sourceTokens - summaryTokens;
-        if (netTokens < (config.summarization.minNetSavingsTokens ?? 0)) {
+        if (request.origin !== "emergency" && netTokens < (config.summarization.minNetSavingsTokens ?? 0)) {
             errors.push({ index, code: "insufficient-savings", message: `net savings ${netTokens} are below the configured minimum` });
         }
         plans.push({
@@ -344,6 +399,7 @@ export function applyCompressionBatch(input) {
         }
         const meta = {
             blockId,
+            origin: plan.request.origin,
             runId,
             mode: plan.request.mode,
             topic: plan.request.topic,
@@ -392,7 +448,14 @@ export function applyCompressionBatch(input) {
             isSummary: true,
             parts: [{ type: "summary-block", blockId, text: meta.summaryText }],
         });
-        state.stats.totalCompressRuns++;
+        if (plan.request.origin !== "emergency")
+            state.stats.totalCompressRuns++;
+        if (plan.request.origin === "emergency") {
+            for (const id of meta.effectiveMessageIds) {
+                state.hardCapDroppedIds.delete(id);
+                state.silentHardCapDroppedIds.delete(id);
+            }
+        }
         const saved = Math.max(0, meta.netTokens);
         state.stats.totalTokensCompressed += saved;
         state.stats.totalTokensSaved += saved;

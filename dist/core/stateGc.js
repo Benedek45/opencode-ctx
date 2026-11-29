@@ -49,12 +49,9 @@ export function runStateGc(messages, state) {
         if (!liveCallIds.has(callId))
             state.maskDecisions.delete(callId);
     }
-    // Prune hardCapDroppedIds for messages truly gone from the array
-    // (if the message is still in the array as isIgnored, we keep the decision)
-    for (const msgId of state.hardCapDroppedIds) {
-        if (!liveMessageIds.has(msgId))
-            state.hardCapDroppedIds.delete(msgId);
-    }
+    // Pending emergency conversion is recovery state, not a disposable pruning
+    // cache. Missing originals must remain visible as an unresolved gap, rather
+    // than GC silently erasing the only record before a durable archive exists.
     // Prune only the legacy mask/offload index, which is strictly callId-keyed.
     // IMPORTANT: state.messageIndex is keyed by CALL ID (not message ID), even
     // though the type comment says "messageId -> entry". The key is toolPart.callId,

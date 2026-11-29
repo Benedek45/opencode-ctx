@@ -5,6 +5,7 @@ import { cloneCoreState, createInitialState } from "../types/state.js";
 import { buildDefaultConfig } from "../core/defaults.js";
 import { planCompressionCandidates } from "../core/compress/eligibility.js";
 import { compressionRequestAges, planCompressionBatch } from "../core/compress/transaction.js";
+import { buildCompressionGuidance } from "../core/nudges.js";
 import type { Tokenizer } from "../services/tokenizer.js";
 
 const tokenizer: Tokenizer = { countTokens: text => text.length };
@@ -111,6 +112,21 @@ describe("pure compression candidate eligibility", () => {
     expect(report.candidates.map(c => c.messageIds)).toEqual([["old"], ["old2"], ["old3"]]);
     expect(report.eligibleTokens).toBe(8 * 400);
     expect(report.candidates).toHaveLength(3);
+  });
+
+  it("offers the largest ranges first and reports how many more exist", () => {
+    const input = setup(0);
+    const split = () => ({ ...message(`system-${input.messages.length}`, "system") });
+    input.messages = [];
+    for (const [id, repeat] of [["tiny1", 40], ["tiny2", 40], ["tiny3", 40], ["large", 400], ["medium", 120]] as const) {
+      input.messages.push(message(id, "assistant", "Evidence. ".repeat(repeat)), split());
+    }
+    const report = verify(input);
+    expect(report.candidates.map(c => c.messageIds)).toEqual([["large"], ["medium"], ["tiny1"]]);
+    expect(report.totalCandidates).toBe(5);
+    expect(buildCompressionGuidance(report)).toContain("(largest 3 of 5)");
+    input.messages = input.messages.slice(0, 4);
+    expect(buildCompressionGuidance(verify(input))).not.toContain("largest");
   });
 
   it("rejects ambiguous/stale boundary refs, covered originals and duplicated calls", () => {

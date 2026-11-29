@@ -5,6 +5,8 @@ import type { Tokenizer } from "../../services/tokenizer.js";
 import type { Logger } from "../../services/logger.js";
 import type { ContentStore } from "../../services/contentStore.js";
 import type { HostMessageEntry, HostToolContext, HostToolResult } from "./host-types.js";
+import { toNeutral } from "./map.js";
+import { type CompressionRequest } from "../../core/compress/transaction.js";
 interface TierSelectionArgs {
     promoteBlockIds?: string[];
     demoteBlockIds?: string[];
@@ -16,6 +18,7 @@ interface RangeCompressionArgs extends TierSelectionArgs {
         endId: string;
         summary: string;
         topic?: string;
+        rewriteBlockIds?: string[];
     }>;
 }
 interface MessageCompressionArgs extends TierSelectionArgs {
@@ -24,6 +27,7 @@ interface MessageCompressionArgs extends TierSelectionArgs {
         messageId: string;
         topic?: string;
         summary: string;
+        rewriteBlockIds?: string[];
     }>;
 }
 export type CompressionOutcome = "committed" | "rejected" | "failed" | "unavailable";
@@ -92,6 +96,15 @@ export declare function buildCompressTool(deps: CompressToolDeps): {
                         type: string;
                         description: string;
                     };
+                    rewriteBlockIds: {
+                        type: string;
+                        description: string;
+                        items: {
+                            type: string;
+                        };
+                        maxItems: number;
+                        uniqueItems: boolean;
+                    };
                 };
                 required: string[];
             };
@@ -143,6 +156,15 @@ export declare function buildCompressMessageTool(deps: CompressToolDeps): {
                     summary: {
                         type: string;
                         description: string;
+                    };
+                    rewriteBlockIds: {
+                        type: string;
+                        description: string;
+                        items: {
+                            type: string;
+                        };
+                        maxItems: number;
+                        uniqueItems: boolean;
                     };
                 };
                 required: string[];
@@ -202,6 +224,12 @@ export declare function commitWorkerCompression(deps: CompressToolDeps, sessionI
     blockIds: string[];
     output: string;
 }>;
+/**
+ * Called only inside the transform's coordinator, before delivery. No model
+ * permission/compliance path, no nested coordinator, and no separate archive
+ * implementation. A failed transaction publishes neither state nor projection.
+ */
+export declare function commitEmergencyCompression(deps: CompressToolDeps, sessionId: string, messages: ReturnType<typeof toNeutral>, rawEntries: HostMessageEntry[], requests: CompressionRequest[]): Promise<boolean>;
 /** Retrieve whole cold summaries and promote their blocks persistently WARM. */
 export declare function buildCompressionArchiveRetrieveTool(deps: CompressToolDeps): {
     description: string;

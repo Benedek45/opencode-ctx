@@ -202,6 +202,7 @@ describe("root session lifecycle", () => {
     let reopened: Record<string, unknown> | undefined;
     try {
       await transform({ sessionID }, { messages: [entry("u1", 1)] });
+      await new FilesystemContentStore(root).flushSessionHistory(sessionID);
       FilePersistence.prototype.save = async function (id, state) {
         if (pause && id === sessionID) { writing.release(); await release.wait; }
         return originalSave.call(this, id, state);
@@ -214,7 +215,7 @@ describe("root session lifecycle", () => {
       closed = true;
       const event = hooks.event as (input: { event: { type: string; properties: { directory: string } } }) => Promise<void>;
       await event({ event: { type: "server.instance.disposed", properties: { directory } } });
-      expect((await new FilesystemContentStore(root).loadSessionHistory(sessionID))?.rawEntries.map(item => item.info.id)).toEqual(["u1"]);
+      expect((await new FilesystemContentStore(root).loadSessionHistory(sessionID, false))?.rawEntries.map(item => item.info.id)).toEqual(["u1"]);
       release.release();
       await Promise.all([pending, queued]);
       expect((receipt.parts[0] as { text: string }).text).toContain("ctx stats");
@@ -283,7 +284,7 @@ describe("root session lifecycle", () => {
       expect(JSON.stringify(savedProjection)).toContain("Durable selected text");
       await transform({ sessionID: "second" }, { messages: [entry("second")] });
       for (let i = 0; i < 30 && firstLoads < 2; i++) {
-        await new Promise(resolve => setTimeout(resolve, 5));
+        await new Promise(resolve => setTimeout(resolve, 20));
         const stat = { parts: [] as HostMessageEntry["parts"] };
         await command({ sessionID: "first", command: "ctx-stats", arguments: "" }, stat);
         expect((stat.parts[0] as { text: string }).text).toContain("ctx stats");

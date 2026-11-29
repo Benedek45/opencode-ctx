@@ -25,7 +25,7 @@ import {
   resolveCompressionTarget,
   buildContextStatusText,
 } from "../core/nudges.js";
-import { computeEffectiveBudget, estimateContextTokens, estimateMessageTokens, parseSafetyCapFraction, resolveSafetyCap } from "../core/tokens.js";
+import { computeEffectiveBudget, estimateContextTokens, estimateMessageTokens, parseSafetyCapFraction, resolveSafetyCap, resolveThreshold } from "../core/tokens.js";
 import { PLACEHOLDER_DEDUP, PLACEHOLDER_STALE_ERROR_INPUT, PLACEHOLDER_PLAIN_MASK, PLACEHOLDER_NEAR_DUPE } from "../core/placeholders.js";
 import { buildTightenedRecencyConfig, getRetentionTurns } from "../core/strategies/guards.js";
 import { CACHE_MODEL_ANTHROPIC, CACHE_MODEL_DEEPSEEK, CACHE_MODEL_OPENAI } from "../core/defaults.js";
@@ -383,6 +383,13 @@ describe("%-threshold resolution", () => {
     expect(resolveSafetyCap("80%", 1_000_000)).toBe(800_000);
     // Absolute number passes through.
     expect(resolveSafetyCap(250_000, 1_000_000)).toBe(250_000);
+  });
+
+  it("keeps the default safety-cap warning below the default hard cap on every window size", () => {
+    const defaults = buildDefaultConfig("s");
+    for (const limit of [32_000, 128_000, 200_000, 325_000, 1_000_000, 2_000_000]) {
+      expect(resolveSafetyCap(defaults.nudges.safetyCap, limit)).toBeLessThan(resolveThreshold(defaults.hardCap, limit));
+    }
   });
 
   it("computeEffectiveBudget honours the headroom-margin form", () => {
@@ -1396,7 +1403,7 @@ describe("token calibration and model-visible request metrics", () => {
     const state = createInitialState("status-cap");
     state.contextTokenMetrics.modelKey = "openai\u0000gpt";
     const config = makeConfig({
-      modelContextLimit: 500,
+      modelContextLimit: 3000,
       hardCap: "100%",
       recencyGuardTurns: 0,
       automation: { automaticPruning: true, modelCompression: true },
@@ -1404,9 +1411,12 @@ describe("token calibration and model-visible request metrics", () => {
       clearAtLeast: 0,
       minRepruneInterval: 0,
     });
-    const messages = Array.from({ length: 10 }, (_, index) =>
-      makeUserMessage(`${index}:` + "x".repeat(200))
-    );
+    // User-only history cannot shrink while preserving every user text. Use
+    // removable work plus a protected recent-user suffix to test the reserve.
+    const messages = [
+      ...Array.from({ length: 6 }, () => makeAssistantMessage("x".repeat(4000))),
+      ...Array.from({ length: 4 }, () => makeUserMessage("continue")),
+    ];
     const result = runPipeline(
       { messages, state, config, nowMs: 1_000, injectContextStatus: true },
       { tokenizer: new CharTokenizer(), workspaceDir: "/ws" },
@@ -1463,10 +1473,10 @@ describe("token calibration and model-visible request metrics", () => {
 
 // ── 39. Fix #8: hardCap Phase 2 drop order ────────────────────────────────────
 
-describe("hardCap Phase 2 drop order: tool-only messages before user text", () => {
+describe("hardCap Phase 2 contiguous emergency spans", () => {
   beforeEach(() => resetCounters());
 
-  it("drops tool-only assistant messages before pure user-text messages", () => {
+  it("includes intervening user text in one oldest span instead of scattering drops by tier", () => {
     const tok = new CharTokenizer();
     const state = createInitialState("t");
 
@@ -1478,10 +1488,9 @@ describe("hardCap Phase 2 drop order: tool-only messages before user text", () =
     // still has the large output, so estimated tokens still exceed the hardCap
     // and Phase 2 must fire to drop whole messages.
     //
-    // After Phase 2 with priority sorting: tool(0) and tool(2) get priority=0
-    // (tool-only) and are dropped first; user(1) and user(3) get priority=2 and
-    // are not needed once the two tools bring context under the cap.
-    const LARGE = makeLargeOutput(1000); // ~250 tokens each
+    // Emergency digests preserve intervening users rather than hiding two
+    // scattered tool messages. Leave room for the visible digest/notice.
+    const LARGE = makeLargeOutput(8000);
     const t0 = makeToolMessage("read", { path: "/f0" }, LARGE, 0);
     const u1 = makeUserMessage("question 1");
     const t2 = makeToolMessage("read", { path: "/f2" }, LARGE, 2);
@@ -1496,11 +1505,8 @@ describe("hardCap Phase 2 drop order: tool-only messages before user text", () =
     const messages = [t0, u1, t2, u3, ...recent];
     state.currentTurn = 10;
 
-    // hardCap=20 absolute tokens: total ≈ 540, dropping both tools (≈530) gets under.
-    // With old (oldest-first) order: tool(0), user(1), tool(2) → user dropped before tool(2).
-    // With new (priority) order: tool(0), tool(2) → no user message ever dropped.
     const config = makeConfig({
-      hardCap: 20,
+      hardCap: 1000,
       modelContextLimit: 1_000_000,
       recencyGuardTurns: 0,
     });
@@ -1510,8 +1516,8 @@ describe("hardCap Phase 2 drop order: tool-only messages before user text", () =
     // Both tool-only messages should be in the drop set
     expect(state.hardCapDroppedIds.has(t0.id)).toBe(true);
     expect(state.hardCapDroppedIds.has(t2.id)).toBe(true);
-    // User messages should NOT be dropped (tools were sufficient)
-    expect(state.hardCapDroppedIds.has(u1.id)).toBe(false);
+    // The user between the tools belongs to the same contiguous digest.
+    expect(state.hardCapDroppedIds.has(u1.id)).toBe(true);
     expect(state.hardCapDroppedIds.has(u3.id)).toBe(false);
   });
 });
@@ -1563,9 +1569,10 @@ describe("state GC: prunes orphaned decision entries", () => {
     runStateGc([ignoredMsg], state);
     expect(state.hardCapDroppedIds.has(msg.id)).toBe(true);
 
-    // Once the message is truly gone from the array, prune it
+    // Emergency pending records are recovery state. Losing a host source must
+    // not silently clear the only record before its durable archive exists.
     runStateGc([], state);
-    expect(state.hardCapDroppedIds.has(msg.id)).toBe(false);
+    expect(state.hardCapDroppedIds.has(msg.id)).toBe(true);
   });
 });
 

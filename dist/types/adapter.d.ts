@@ -48,6 +48,8 @@ export interface PipelineResult {
      * mechanical masking as the fallback in the meantime.
      */
     compressRequests: CompressRequest[];
+    /** Mechanical digests requiring a durable adapter transaction before delivery. */
+    emergencyRequests: import("../core/compress/transaction.js").CompressionRequest[];
     /** Validator-compatible, advisory candidates for nudges/tools/worker scheduling. */
     compressionCandidates?: import("../core/compress/eligibility.js").CompressionCandidateReport;
     /**
@@ -72,5 +74,7 @@ export interface PipelineInput {
     nowMs: number;
     /** OpenCode-only safe message-channel delivery; other adapters inject themselves. */
     injectContextStatus?: boolean;
+    /** Leave silently dropped legacy runs unconverted for now (adapter storage is busy). */
+    deferSilentEmergency?: boolean;
 }
 //# sourceMappingURL=adapter.d.ts.map

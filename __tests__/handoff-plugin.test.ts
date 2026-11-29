@@ -85,10 +85,15 @@ describe("portable slash command integration", () => {
     expect((await new FilePersistence(storage).load("destination"))?.stats.totalTurns).toBe(stateBefore.stats.totalTurns);
 
     await rm(join(root, ".ctx"), { recursive: true });
+    // History checkpoints are written shortly after a request. Finish this
+    // process's pending one first, as a clean shutdown does; otherwise it would
+    // land after the new process's write and replace it with older history.
+    await new FilesystemContentStore(storage).flushSessionHistory("destination");
     // A new process guarantees no sharedSessionStore or content-store cache reuse.
     const pluginPath = new URL("../adapters/opencode/plugin.ts", import.meta.url).pathname;
     const script = `import { CtxPlugin } from ${JSON.stringify(pluginPath)};
       import { readFile } from 'node:fs/promises';
+      import { FilesystemContentStore } from ${JSON.stringify(new URL("../adapters/opencode/content-store.ts", import.meta.url).pathname)};
       const hooks = await CtxPlugin({}, ${JSON.stringify({ ctx: { ...opts(root).ctx, controlServer: { enabled: true, port: 0, openBrowser: false } } })});
       const html=await readFile(${JSON.stringify(join(storage, "ctx-control.html"))},'utf8');
       const url=new URL(JSON.parse(html.match(/location\\.replace\\((".*")\\)/)[1]));
@@ -96,6 +101,7 @@ describe("portable slash command integration", () => {
       const dashboard=await response.json();
       const out = { messages: [${JSON.stringify(user("destination", "du2", "AFTER RESTART"))}] };
       await hooks['experimental.chat.messages.transform']({sessionID:'destination'},out);
+      await new FilesystemContentStore(${JSON.stringify(storage)}).flushSessionHistory('destination');
       await new Promise(resolve=>process.stdout.write('HANDOFF_RESULT:'+JSON.stringify({messages:out.messages,dashboard}),resolve));
       process.exit(0);`;
     const child = JSON.parse(execFileSync(process.execPath, ["--eval", script], { encoding: "utf8" }).split("HANDOFF_RESULT:").at(-1)!);

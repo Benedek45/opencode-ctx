@@ -23,6 +23,7 @@ import type { Tokenizer } from "../services/tokenizer.js";
 import { PLACEHOLDER_DEDUP, PLACEHOLDER_STALE_ERROR_INPUT, PLACEHOLDER_NEAR_DUPE } from "./placeholders.js";
 import { buildCompressionIndex } from "./compress/transaction.js";
 import { buildColdCatalog, selectActiveRootBlocks } from "./contextTiers.js";
+import { withEmergencyGapNotices } from "./compress/emergency.js";
 
 /**
  * Apply all stored pruning decisions to the message list.
@@ -227,7 +228,7 @@ export function applyDecisions(
     result.push(buildSummaryMessage("__ctx_cold_catalog", catalog.text, state.sessionId, selectActiveRootBlocks(state).find(block => coldBlockIds.has(block.blockId))?.createdAt ?? 0));
   }
 
-  return result;
+  return hardCapDroppedIds.size ? withEmergencyGapNotices(result, state) : result;
 }
 
 function buildSummaryMessage(

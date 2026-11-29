@@ -11,6 +11,10 @@ export interface ContextTokenMetrics {
     addedTokens?: number;
     targetTokens: number;
     tokensToRemove: number;
+    emergency?: {
+        count: number;
+        sourceTokens: number;
+    };
 }
 /**
  * Low-water mark for repeated model compression. Normally this is the low

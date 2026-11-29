@@ -10,8 +10,9 @@
 //   Phase 1 — force-mask/offload ALL eligible tool outputs (Cost-ROI gate
 //             bypassed: at the hard cap, avoiding an API error outranks cache
 //             economics).
-//   Phase 2 — if still over, drop the oldest whole non-recent, non-protected
-//             messages until under the cap (lossy last resort).
+//   Phase 2 — select oldest contiguous removable spans for durable emergency
+//             blocks. Until the adapter commits them, visible gap notices replace
+//             the spans. The adapter retries uncommitted spans on the next request.
 //
 // Decisions persist in state (maskDecisions via Phase 1; hardCapDroppedIds via
 // Phase 2) so applyDecisions re-applies them every turn under the re-fed history.
@@ -19,11 +20,15 @@ import { defaultTokenizer } from "../../services/tokenizer.js";
 import { resolveThreshold, estimateContextTokens, estimateMessageTokens } from "../tokens.js";
 import { isAlwaysProtected, buildTightenedRecencyConfig } from "./guards.js";
 import { runObservationMask } from "./observationMask.js";
+import { buildEmergencyDigest, withEmergencyGapNotices } from "../compress/emergency.js";
+import { recordProjectionEdit } from "../projectionEdits.js";
 /**
  * Force context under config.hardCap. No-op unless the estimated context exceeds
  * the cap, so on roomy windows (the common case) this never touches anything.
  */
-export function runHardCap(messages, currentTurn, config, state, workspaceDir, tokenizer = defaultTokenizer, nowMs = 0) {
+export function runHardCap(messages, currentTurn, config, state, workspaceDir, tokenizer = defaultTokenizer, nowMs = 0, 
+/** Exact pre-mask originals, so required protected content is never digested from placeholders. */
+sourceMessages = messages) {
     const hardCapTokens = resolveThreshold(config.hardCap, config.modelContextLimit);
     let current = estimateContextTokens(messages, tokenizer) + (config.systemPromptTokens || 0);
     if (!Number.isFinite(hardCapTokens) || current <= hardCapTokens) {
@@ -58,13 +63,7 @@ export function runHardCap(messages, currentTurn, config, state, workspaceDir, t
     tokensSaved += masked.tokensSaved;
     offloadRequests.push(...masked.offloadRequests);
     current = estimateContextTokens(working, tokenizer) + (config.systemPromptTokens || 0);
-    // ── Phase 2: drop whole messages, preferring tool-output messages over user intent ──
-    //
-    // Drop order: (0) tool-only messages first → (1) mixed tool+user-text → (2) pure
-    // user-text last.  Within each tier, oldest first. This preserves user intent
-    // (questions, instructions) as long as possible while still getting under the cap.
-    // Previously the loop dropped strictly oldest-first regardless of role, which
-    // could discard user questions before tool responses.
+    // ── Phase 2: oldest contiguous spans, with digest overhead reserved ──
     let droppedCount = 0;
     if (current > hardCapTokens) {
         const keepRecentUserTurns = Math.max(config.recencyGuardTurns, 4);
@@ -83,46 +82,74 @@ export function runHardCap(messages, currentTurn, config, state, workspaceDir, t
         if (usersSeen < keepRecentUserTurns) {
             cutoff = usersSeen === 0 ? Math.max(0, working.length - keepRecentUserTurns) : 0;
         }
-        const candidates = [];
+        const runs = [];
+        let run = [];
+        const flush = () => { if (run.length)
+            runs.push(run); run = []; };
         for (let i = 0; i < working.length; i++) {
             if (i >= cutoff)
                 break;
             const m = working[i];
-            if (m.isIgnored)
+            if (m.isIgnored || m.isSummary || state.hardCapDroppedIds.has(m.id)
+                || m.isManualReplacement || m.id.startsWith("__")
+                || m.parts.some(p => p.type === "tool" && (isAlwaysProtected(p.tool) || p.status === "pending" || p.status === "running"))) {
+                flush();
                 continue;
-            if (m.isSummary)
-                continue;
-            if (state.hardCapDroppedIds.has(m.id))
-                continue;
-            if (m.parts.some(p => p.type === "tool" && isAlwaysProtected(p.tool)))
-                continue;
+            }
             // Tool turn metadata remains authoritative even in a partial/tool-only feed.
-            if (m.parts.some(p => p.type === "tool" && p.turn !== undefined && p.turn >= currentTurn))
+            if (m.parts.some(p => p.type === "tool" && p.turn !== undefined && p.turn >= currentTurn)) {
+                flush();
                 continue;
-            const hasTools = m.parts.some(p => p.type === "tool");
-            const hasUserText = m.role === "user" && m.parts.some(p => p.type === "text");
-            // priority 0 = tool-only (drop first), 1 = mixed, 2 = user-text-only (drop last)
-            const priority = hasTools && !hasUserText ? 0 : hasTools && hasUserText ? 1 : 2;
-            candidates.push({ idx: i, cost: estimateMessageTokens(m, tokenizer), priority });
+            }
+            run.push(i);
         }
-        // Sort: priority ASC (cheapest-intent first), then index ASC (oldest first within tier)
-        candidates.sort((a, b) => a.priority !== b.priority ? a.priority - b.priority : a.idx - b.idx);
+        flush();
         const next = working.map(m => ({ ...m }));
-        for (const { idx, cost } of candidates) {
+        const changedIds = [];
+        const originals = new Map(sourceMessages.map(m => [m.id, m]));
+        for (const indices of runs) {
             if (current <= hardCapTokens)
                 break;
-            state.hardCapDroppedIds.add(next[idx].id);
-            next[idx].isIgnored = true;
-            current -= cost;
-            tokensSaved += cost;
-            droppedCount++;
+            const costs = [0];
+            for (const idx of indices)
+                costs.push(costs.at(-1) + estimateMessageTokens(working[idx], tokenizer));
+            const saving = (length) => costs[length] - tokenizer.countTokens(buildEmergencyDigest(indices.slice(0, length).map(idx => originals.get(working[idx].id) ?? working[idx]), config, tokenizer)) - 32;
+            let length = indices.length;
+            let saved = saving(length);
+            if (saved <= 0)
+                continue;
+            if (current - saved <= hardCapTokens) {
+                // O(log n) digest construction rather than quadratic reserialization.
+                let low = 1, high = length;
+                while (low < high) {
+                    const mid = Math.floor((low + high) / 2);
+                    if (current - saving(mid) <= hardCapTokens)
+                        high = mid;
+                    else
+                        low = mid + 1;
+                }
+                length = low;
+                saved = saving(length);
+            }
+            for (const idx of indices.slice(0, length)) {
+                state.hardCapDroppedIds.add(next[idx].id);
+                changedIds.push(next[idx].id);
+                next[idx].isIgnored = true;
+                droppedCount++;
+            }
+            current -= saved;
+            tokensSaved += saved;
         }
-        working = next;
+        if (changedIds.length)
+            recordProjectionEdit(state, changedIds, changedIds.map(id => `__ctx_emergency_gap_${id}`));
+        working = withEmergencyGapNotices(next, state);
     }
     const fired = masked.tokensSaved > 0 || droppedCount > 0;
     if (fired) {
         state.stats.totalHardCapPasses = (state.stats.totalHardCapPasses ?? 0) + 1;
     }
+    // Report the actual fallback projection, including visible gap-notice overhead.
+    current = estimateContextTokens(working, tokenizer) + (config.systemPromptTokens || 0);
     return {
         messages: working,
         tokensSaved,

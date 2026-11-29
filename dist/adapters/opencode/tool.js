@@ -17,9 +17,17 @@ import { buildCompressionGuidance, resolveCompressionTarget } from "../../core/n
 import { planCompressionCandidates } from "../../core/compress/eligibility.js";
 import { applyDecisions } from "../../core/applyDecisions.js";
 import { recordProjectionEdit } from "../../core/projectionEdits.js";
+import { emergencyBlockStats } from "../../core/compress/emergency.js";
 import { applyDirectedTierSelection, planDirectedTierSelection, } from "../../core/contextTiers.js";
 import { archiveCompressionSource, archiveCompressionSummary, buildRetrievalToolOutput, loadCompressionSource, loadCompressionSummary, redactInactiveArchiveRetrievals, retrieveCompressionSummaries, searchCompressionSummaries, } from "./compression-archive.js";
 // ── Compress tool schema ──────────────────────────────────────────────────────
+const rewriteBlockIdsSchema = {
+    type: "array",
+    description: "Optional. Compressed blocks inside this target whose summaries your summary REPLACES. Without it, every included block's summary is kept verbatim inside the new block. List a block only when your summary restates everything from it that still matters; its old summary and originals stay archived.",
+    items: { type: "string" },
+    maxItems: 32,
+    uniqueItems: true,
+};
 /**
  * The compress tool args schema (range mode only — message mode is out of scope for v1).
  *
@@ -57,6 +65,7 @@ const compressArgsSchema = {
                     type: "string",
                     description: "Complete technical summary replacing all content in range. Use the 7-section structure: ## Goal & Framework / ## Decisions / ## Artifacts / ## Figures & Source Attributions / ## Open [DATA NEEDED] Items / ## Open Questions / ## Next Steps. MUST: keep every figure with its source attribution. MUST: copy every [DATA NEEDED: ...] item verbatim. Place `(bN)` where a selected prior block belongs; selected block text is expanded mechanically and unknown block refs are rejected.",
                 },
+                rewriteBlockIds: rewriteBlockIdsSchema,
             },
             required: ["startId", "endId", "summary"],
         },
@@ -90,6 +99,7 @@ const compressMessageArgsSchema = {
                 messageId: { type: "string", description: "Message or block ref (for example m0001 or b2)" },
                 topic: { type: "string", description: "Short label for this message" },
                 summary: { type: "string", description: "Complete technical summary replacing this message" },
+                rewriteBlockIds: rewriteBlockIdsSchema,
             },
             required: ["messageId", "topic", "summary"],
         },
@@ -246,10 +256,12 @@ export function buildCompressionStatusTool(deps) {
                 return {
                     output: [buildCompressionGuidance(report),
                         `Visible eligible ~${report.eligibleTokens.toLocaleString()} tokens; protected ~${report.protectedTokens.toLocaleString()} tokens.`,
+                        `Emergency blocks: ${emergencyBlockStats(state).count}; ~${emergencyBlockStats(state).sourceTokens} archived source tokens.`,
                         ...(last ? [`Last unsuccessful compression attempt (user turn ${last.turn}): ${last.outcome}${last.codes.length ? ` [${last.codes.join(", ")}]` : ""}.`] : []),
                     ].join("\n"),
                     title: `compression status (${report.candidates.length} candidates)`,
                     metadata: {
+                        emergency: emergencyBlockStats(state),
                         candidates: report.candidates.map(candidate => ({ startRef: candidate.startRef,
                             endRef: candidate.endRef, messageCount: candidate.messageIds.length, sourceTokens: candidate.sourceTokens })),
                         eligibleTokens: report.eligibleTokens, protectedTokens: report.protectedTokens,
@@ -297,6 +309,26 @@ export async function commitWorkerCompression(deps, sessionId, args, directory =
     const object = typeof result === "object" ? result : { output: result };
     return { committed: outcome === "committed", outcome, codes,
         blockIds: Array.isArray(object.metadata?.blockIds) ? object.metadata.blockIds : [], output: object.output };
+}
+/**
+ * Called only inside the transform's coordinator, before delivery. No model
+ * permission/compliance path, no nested coordinator, and no separate archive
+ * implementation. A failed transaction publishes neither state nor projection.
+ */
+export async function commitEmergencyCompression(deps, sessionId, messages, rawEntries, requests) {
+    const state = deps.getState(sessionId), config = deps.getConfig(sessionId);
+    if (!state || !config || !config.automation.automaticPruning || !requests.length
+        || requests.some(request => request.origin !== "emergency"))
+        return false;
+    // Requests only cover messages present in this feed. A dropped message the
+    // host no longer supplies cannot be archived; it stays recorded and reported
+    // as a gap, but must not block converting everything that is present.
+    const result = await executeCompressionTransaction(deps, {
+        sessionID: sessionId, messageID: "", agent: "ctx-emergency", directory: "", worktree: "",
+        abort: new AbortController().signal, metadata() { },
+        async ask() { throw new Error("emergency compression cannot request permissions"); },
+    }, messages, rawEntries, deps.getProjectedEntries(sessionId) ?? rawEntries, config, state, requests, "Emergency context preservation", {});
+    return outcomeOf(result).outcome === "committed";
 }
 /** Retrieve whole cold summaries and promote their blocks persistently WARM. */
 export function buildCompressionArchiveRetrieveTool(deps) {
@@ -516,6 +548,7 @@ async function executeRangeCompression(deps, args, context, beforeCommit) {
             summary: range?.summary,
             startRef: range?.startId,
             endRef: range?.endId,
+            ...(range?.rewriteBlockIds !== undefined ? { rewriteBlockIds: range.rewriteBlockIds } : {}),
         };
     });
     return executeCompressionTransaction(deps, context, messages, rawEntries, entries, config, state, requests, batchTopic ?? requests[0]?.topic ?? "untitled", args, beforeCommit);
@@ -550,6 +583,7 @@ async function executeMessageCompression(deps, args, context) {
             content: item?.messageId,
             summary: item?.summary,
             messageRef: item?.messageId,
+            ...(item?.rewriteBlockIds !== undefined ? { rewriteBlockIds: item.rewriteBlockIds } : {}),
         };
     });
     return executeCompressionTransaction(deps, context, messages, rawEntries, entries, config, state, requests, batchTopic ?? requests[0]?.topic ?? "untitled", args);
@@ -562,6 +596,7 @@ async function executeCompressionTransaction(deps, context, messages, rawEntries
         }, "failed", ["content-store-unavailable"]);
     }
     const beforeTokenizer = effectiveTokenizer(deps, context.sessionID, state);
+    const emergency = requests.length > 0 && requests.every(request => request.origin === "emergency");
     const beforeTokens = estimateContextTokens(toNeutral(projectedEntries, state), beforeTokenizer)
         + (config.systemPromptTokens || 0);
     const applied = applyCompressionBatch({
@@ -580,7 +615,7 @@ async function executeCompressionTransaction(deps, context, messages, rawEntries
     // summary. Require actual projected headroom before creating any new archives.
     const proposedTokens = estimateContextTokens(applied.messages, beforeTokenizer)
         + (config.systemPromptTokens || 0);
-    if (proposedTokens >= beforeTokens) {
+    if (!emergency && proposedTokens >= beforeTokens) {
         return withOutcome({ output: "compression rejected; nothing was changed\n[0] insufficient-savings: summary does not reduce the current visible projection",
             title: "compress (rejected)" }, "rejected", ["insufficient-savings"]);
     }
@@ -627,7 +662,7 @@ async function executeCompressionTransaction(deps, context, messages, rawEntries
         }
     }
     let tierChanges;
-    if (config.automation.automaticPruning && config.contextTiers.enabled) {
+    if (!emergency && config.automation.automaticPruning && config.contextTiers.enabled) {
         const tierTokenizer = effectiveTokenizer(deps, context.sessionID, applied.state);
         const plannedTiers = planDirectedTierSelection(applied.state, tierSelection, config.contextTiers, tierTokenizer, config.modelContextLimit);
         if (!plannedTiers.ok) {
@@ -659,6 +694,29 @@ async function executeCompressionTransaction(deps, context, messages, rawEntries
     }
     if ((tierChanges?.changedBlockIds.length ?? 0) > 0 || removedRetrievalMessageIds.size > 0) {
         recordProjectionEdit(applied.state, [...(tierChanges?.effectiveMessageIds ?? []), ...removedRetrievalMessageIds], tierChanges?.cutIds ?? []);
+    }
+    if (emergency) {
+        const cuts = applied.blockIds.map(id => `__summary_${id}`);
+        if (config.contextTiers.enabled) {
+            // Spans an older version removed silently have cost the model nothing
+            // since. Converting them must not grow the context, so those blocks start
+            // COLD: one catalog line, digest and originals archived. Spans removed by
+            // this version keep their digest visible.
+            let cold = false;
+            applied.plans.forEach((plan, index) => {
+                const block = applied.state.blockRegistry.get(applied.blockIds[index]);
+                if (!block?.durableSourceRef || !block.durableSummaryRef)
+                    return;
+                if (!plan.effectiveMessageIds.every(id => state.silentHardCapDroppedIds.has(id)))
+                    return;
+                block.projectionTier = "cold";
+                block.updatedAtTurn = applied.state.currentTurn;
+                cold = true;
+            });
+            if (cold)
+                cuts.push("__summary___ctx_cold_catalog");
+        }
+        recordProjectionEdit(applied.state, applied.plans.flatMap(plan => plan.effectiveMessageIds), cuts);
     }
     try {
         if (beforeCommit && !await beforeCommit()) {
@@ -784,6 +842,7 @@ ARGS:
   - endId: The last message ID to include (inclusive)
   - summary: Your complete technical summary (see 7-section structure below)
   - topic: Optional per-range label; defaults to the top-level topic
+  - rewriteBlockIds: Optional. Blocks inside the range whose summaries your summary replaces (see rule 4)
 - promoteBlockIds: Optional COLD active-root block IDs from the catalog to make persistently WARM. Retrieve/search first when relevance is unclear. In strict mode the promoted set must fit the WARM target; in advisory mode the model owns the choice.
 - demoteBlockIds: Optional WARM active-root block IDs to move persistently COLD. Use these to make room for more relevant promoted summaries.
 
@@ -800,7 +859,7 @@ RULES:
 1. Every figure/number MUST keep its source attribution (file + location). If you cannot attribute it, keep the raw sentence verbatim.
 2. Copy EVERY open [DATA NEEDED: ...] item into the Open [DATA NEEDED] Items section verbatim. Never omit one. Never invent a value to resolve it.
 3. If your range follows an existing (bN) summary, reference it and EXTEND its structure with only new deltas — do not restate unchanged content.
-4. (bN) is reserved for a selected compressed block. The engine expands it with the exact prior summary; references to blocks outside the selected target are rejected.
+4. A block inside the range keeps its summary verbatim: (bN) places it once at that position, otherwise it is appended. To mention a block without placing it, write its id without parentheses; a (bN) for a block outside the range is rejected. To consolidate instead, list the block in rewriteBlockIds and restate everything from it that still matters in your own summary: its old text is then not carried forward (it stays archived, and decompressing restores it). Rewrite when several older summaries overlap or carry detail that no longer matters.
 5. Tier choices are transactional with compression. Invalid, consumed, archive-incomplete, or overlapping choices reject the whole call. Over-target choices reject only in strict budget mode.
 
 SIDE EFFECTS: The compressed messages are replaced with a reversible summary block. Exact originals are preserved in the durable content store.`;

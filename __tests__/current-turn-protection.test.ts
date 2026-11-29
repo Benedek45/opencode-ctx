@@ -125,7 +125,9 @@ describe("current user turn is a mechanical pruning safety floor", () => {
     config.modelContextLimit = 1000;
     const state = createInitialState("test");
     state.currentTurn = 6;
-    const old = makeUserMessage(output);
+    // User-only text cannot be removed without being preserved in the digest.
+    // Assistant work can be inventoried while keeping the current tool intact.
+    const old = { ...makeUserMessage(output), role: "assistant" as const };
     const current = makeToolMessage("read", { path: "/current" }, "needed result", 6);
     const messages = [old, ...Array.from({ length: 5 }, () => makeUserMessage("continue")), current];
     const result = runPipeline({ messages, state, config, nowMs: 1 }, { tokenizer, workspaceDir });

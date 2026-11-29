@@ -37,6 +37,7 @@ import { applyTierDemotions, expireTemporaryRetrievals, planTierDemotions } from
 import { cachePruneAllowed } from "./budget/costRoi.js";
 import { planCompressionCandidates } from "./compress/eligibility.js";
 import { upgradeNearDupeDecisions } from "./strategies/nearDupe.js";
+import { emergencyRequests, emergencyBlockStats, emergencyDigestReserve } from "./compress/emergency.js";
 
 /** Services required by the pipeline. */
 export interface PipelineServices {
@@ -268,11 +269,13 @@ export function runPipeline(
     ? runHardCap(
         afterEscalation,
         state.currentTurn,
-        config,
+        { ...config, systemPromptTokens: (config.systemPromptTokens || 0)
+          + emergencyDigestReserve(messages, afterEscalation, state, config, tokenizer) },
         state,
         workspaceDir,
         tokenizer,
-        nowMs
+        nowMs,
+        messages,
       )
     : {
         messages: afterEscalation,
@@ -298,6 +301,7 @@ export function runPipeline(
     for (const [messageId, override] of state.manualOverrides) {
       if (override.mode !== "keep") continue;
       state.hardCapDroppedIds.delete(messageId);
+      state.silentHardCapDroppedIds.delete(messageId);
       const source = manualOverrideSource.find(message => message.id === messageId);
       for (const part of source?.parts ?? []) {
         if (part.type !== "tool") continue;
@@ -312,9 +316,11 @@ export function runPipeline(
   // bypass the provider's actual context limit. This second pass uses the model
   // limit itself, not the lower policy cap.
   const previousRequestTokens = state.contextTokenMetrics.lastRequestTokens;
+  const emergency = emergencyBlockStats(state);
   const compressionTarget = resolveCompressionTarget(config);
   const preEmergencyTokens = estimateContextTokens(afterOverrides, tokenizer) + (config.systemPromptTokens || 0);
   const reserveMetrics = {
+    emergency,
     modelKey: state.contextTokenMetrics.modelKey,
     currentTokens: preEmergencyTokens,
     previousTokens: previousRequestTokens,
@@ -339,11 +345,14 @@ export function runPipeline(
     ? runHardCap(
         afterOverrides,
         state.currentTurn,
-        { ...config, hardCap: Math.max(0, config.modelContextLimit - providerReserve) },
+        { ...config, hardCap: Math.max(0, config.modelContextLimit - providerReserve),
+          systemPromptTokens: (config.systemPromptTokens || 0)
+            + emergencyDigestReserve(messages, afterOverrides, state, config, tokenizer) },
         state,
         workspaceDir,
         tokenizer,
-        nowMs
+        nowMs,
+        messages,
       )
     : {
         messages: afterOverrides,
@@ -372,6 +381,7 @@ export function runPipeline(
   let nudgeText: string | undefined;
   let contextStatusText = "";
   let contextMetrics = {
+    emergency,
     modelKey: state.contextTokenMetrics.modelKey,
     currentTokens: predictedTokens,
     previousTokens: previousRequestTokens,
@@ -387,6 +397,13 @@ export function runPipeline(
   const latestUser = [...finalizedBase].reverse().find(message => !message.isIgnored && message.role === "user");
   const freshUserTurn = conversationTail?.role === "user" && conversationTail.id === latestUser?.id;
   const persistedAnchor = state.contextTokenMetrics.anchoredStatus;
+  const emergencyMarker = emergency.count
+    ? ` Emergency blocks: ${emergency.count}; ~${emergency.sourceTokens} archived source tokens.` : "";
+  // A changed emergency graph is already one explicit projection edit. Refresh
+  // its accounting once, even in a tool loop; do not advance the user nudge clock.
+  const refreshEmergencyStatus = emergencyMarker
+    ? !persistedAnchor?.text.includes(emergencyMarker)
+    : persistedAnchor?.text.includes(" Emergency blocks:") === true;
   const reusableAnchor = !freshUserTurn
     && latestUser !== undefined
     && persistedAnchor?.userMessageId === latestUser.id
@@ -407,6 +424,7 @@ export function runPipeline(
         )
       : state.nudgeEscalation;
     contextMetrics = {
+      emergency,
       modelKey: state.contextTokenMetrics.modelKey,
       currentTokens: predictedTokens,
       previousTokens: previousRequestTokens,
@@ -417,7 +435,7 @@ export function runPipeline(
     contextStatusText = buildContextStatusText(contextMetrics, modelCompression, compressionCandidates);
     nudgeText = buildNudgeText(nudgeLevel, predictedTokens, budget.effectiveBudget, updatedEscalation.ignoredStreak, compressionCandidates);
     const freshSuffix = [contextStatusText, nudgeText].filter(Boolean).join("\n\n");
-    deliveredSuffix = freshUserTurn ? freshSuffix : reusableAnchor?.text ?? "";
+    deliveredSuffix = freshUserTurn || refreshEmergencyStatus ? freshSuffix : reusableAnchor?.text ?? "";
     withContextStatus = mayInjectContextStatus
       ? appendNudgeToLastUser(finalizedBase, deliveredSuffix, reusableAnchor?.userMessageId)
       : finalizedBase;
@@ -440,6 +458,7 @@ export function runPipeline(
     nudgeLevel = "none";
     updatedEscalation = state.nudgeEscalation;
     contextMetrics = {
+      emergency,
       modelKey: state.contextTokenMetrics.modelKey,
       currentTokens: predictedTokens,
       previousTokens: previousRequestTokens,
@@ -450,7 +469,7 @@ export function runPipeline(
     contextStatusText = "";
     nudgeText = undefined;
     if (freshUserTurn) delete state.contextTokenMetrics.anchoredStatus;
-  } else if (mayInjectContextStatus && freshUserTurn && latestUser && deliveredSuffix) {
+  } else if (mayInjectContextStatus && (freshUserTurn || refreshEmergencyStatus) && latestUser && deliveredSuffix) {
     state.contextTokenMetrics.anchoredStatus = {
       userMessageId: latestUser.id,
       text: deliveredSuffix,
@@ -477,7 +496,7 @@ export function runPipeline(
   // accounting is NOT applied here: the caller acknowledges it only once the host
   // has actually received these messages (see PipelineResult.projectionEdit), so a
   // failure between projection and delivery leaves the edit pending.
-  const projectionEdit = prefixRewritePending
+  const projectionEdit = prefixRewritePending || hasPendingProjectionRewrite(state)
     ? measureProjectionEditImpact(afterHardCap, finalized, state, tokenizer)
     : undefined;
 
@@ -518,6 +537,9 @@ export function runPipeline(
     savedThisRun: cascadeResult.tokensSaved + escalationTokensSaved + hardCapResult.tokensSaved + emergencyCapResult.tokensSaved,
     cumulativeSaved: state.stats.totalTokensSaved,
     compressRequests,
+    emergencyRequests: automaticPruning
+      ? emergencyRequests(messages, state, config, tokenizer, { deferSilent: input.deferSilentEmergency === true })
+      : [],
     compressionCandidates,
     projectionEdit,
     telemetryEvents: [], // events are streamed via emit callback; array is for callers without a callback

@@ -286,7 +286,7 @@ describe("FilesystemContentStore", () => {
       expect(Object.keys(shared).sort()).toEqual([
         "contentWriteChain", "historyChain", "historyMetadata", "indexCache", "indexLoadPromise", "indexStamp", "indexWriteChain",
         "pendingDeletions", "pendingUpserts",
-      ]);
+      ].concat(["historyBodies", "historyJobs", "historyWrites"]).sort());
       expect(JSON.stringify(shared.indexCache)).not.toContain(record.data);
       expect(JSON.stringify([...(shared.pendingUpserts as Map<string, unknown>).values()])).not.toContain(record.data);
       expect(JSON.stringify([...(shared.historyMetadata as Map<string, unknown>).values()])).not.toContain(record.data);

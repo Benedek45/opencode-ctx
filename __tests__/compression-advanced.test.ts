@@ -322,6 +322,61 @@ describe("advanced compression transactions", () => {
     expect(secondProjection.filter(message => message.id === `__summary_${blockId}`)).toHaveLength(1);
   });
 
+  it("replaces a listed block's summary instead of carrying it, and restores it on decompress", () => {
+    const messages = [
+      textMessage("m1", "assistant", "first source ".repeat(40)),
+      textMessage("m2", "assistant", "second source ".repeat(40)),
+      textMessage("m3", "assistant", "third source ".repeat(40)),
+    ];
+    const children = applyCompressionBatch({
+      messages, state: createInitialState("s"), config: config(), tokenizer: lengthTokenizer, nowMs: 1,
+      requests: [
+        request({ mode: "message", messageRef: "m1", startRef: undefined, endRef: undefined, summary: "OLD ALPHA WORDING" }),
+        request({ mode: "message", messageRef: "m2", startRef: undefined, endRef: undefined, summary: "OLD BETA WORDING" }),
+      ],
+    });
+    expect(children.ok).toBe(true);
+    if (!children.ok) return;
+    const [alpha, beta] = children.blockIds;
+    const rewrite = (state = children.state, rewriteBlockIds: unknown = [alpha]) => ({
+      messages: children.messages, state, config: config(), tokenizer: lengthTokenizer, nowMs: 2,
+      requests: [request({ startRef: alpha, endRef: "m3", summary: `Merged: alpha facts restated; see (${alpha}).`,
+        rewriteBlockIds: rewriteBlockIds as string[] })],
+    });
+
+    // The superseded text must stay retrievable, so an unarchived summary cannot be rewritten.
+    const unarchived = planCompressionBatch(rewrite());
+    expect(unarchived.ok).toBe(false);
+    if (!unarchived.ok) expect(unarchived.errors.map(error => error.message).join()).toContain("not archived");
+
+    const archived = cloneCoreState(children.state);
+    for (const id of [alpha, beta]) {
+      Object.assign(archived.blockRegistry.get(id)!, { durableSourceRef: `source-${id}`, durableSummaryRef: `summary-${id}` });
+    }
+    for (const bad of [["b999"], ["m3"], "b1", [7]]) {
+      const rejected = planCompressionBatch(rewrite(archived, bad));
+      expect(rejected.ok).toBe(false);
+      if (!rejected.ok) expect(rejected.errors.every(error => error.code === "invalid-block-reference")).toBe(true);
+    }
+
+    const merged = applyCompressionBatch(rewrite(archived));
+    expect(merged.ok).toBe(true);
+    if (!merged.ok) return;
+    const parent = merged.state.blockRegistry.get(merged.blockIds[0])!;
+    // Alpha was rewritten: its old text is gone and its placeholder is a plain mention.
+    expect(parent.summaryText).not.toContain("OLD ALPHA WORDING");
+    expect(parent.summaryText).toContain(`see ${alpha}.`);
+    // Beta was only included, so it is still carried verbatim, once.
+    expect(parent.summaryText!.split("OLD BETA WORDING")).toHaveLength(2);
+    expect(parent.consumedBlockIds).toEqual([alpha, beta]);
+    expect(merged.state.blockRegistry.get(alpha)!.summaryText).toBe("OLD ALPHA WORDING");
+
+    const restored = deactivateCompressionBlock(merged.state, merged.blockIds[0])!;
+    const visible = applyDecisions(messages, restored.state).filter(message => !message.isIgnored);
+    expect(visible.map(message => message.id)).toEqual([`__summary_${alpha}`, `__summary_${beta}`, "m3"]);
+    expect(visible[0].parts[0]).toMatchObject({ type: "summary-block", text: "OLD ALPHA WORDING" });
+  });
+
   it("expands selected block placeholders and rejects references outside the target", () => {
     const first = applyCompressionBatch({
       messages: [textMessage("m1", "assistant", "source ".repeat(40))],
@@ -347,6 +402,22 @@ describe("advanced compression transactions", () => {
     const parentSummary = expanded.state.blockRegistry.get(expanded.blockIds[0])!.summaryText;
     expect(parentSummary).toContain("CHILD FACTS");
     expect(parentSummary).not.toContain(`(${childId})`);
+
+    const repeated = applyCompressionBatch({
+      messages: first.messages,
+      state: first.state,
+      config: config(),
+      tokenizer: lengthTokenizer,
+      nowMs: 2,
+      requests: [request({ mode: "message", messageRef: childId, startRef: undefined, endRef: undefined,
+        summary: `Earlier work is in (${childId}). Later steps built on (${childId}) again.` })],
+    });
+    expect(repeated.ok).toBe(true);
+    if (!repeated.ok) return;
+    const repeatedSummary = repeated.state.blockRegistry.get(repeated.blockIds[0])!.summaryText!;
+    expect(repeatedSummary.split("CHILD FACTS")).toHaveLength(2);
+    expect(repeatedSummary).toContain(`built on ${childId} again`);
+    expect(repeatedSummary).not.toContain(`(${childId})`);
 
     const invalid = planCompressionBatch({
       messages: [textMessage("m2", "assistant", "source ".repeat(40))],

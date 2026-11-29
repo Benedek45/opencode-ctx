@@ -1,5 +1,22 @@
 import type { ContentStore, ContentRecord, ContentWriteRequest, ContentSearchQuery, ContentSearchResults, ContentMetadata, ContentStoreSnapshot, ContentWriteResult } from "../../services/contentStore.js";
 import type { HostMessageEntry } from "./host-types.js";
+export interface LegacyPurgeReport {
+    removed: Record<string, {
+        records: number;
+        bytes: number;
+    }>;
+    remaining: Record<string, {
+        records: number;
+        bytes: number;
+    }>;
+    /** Legacy blobs that were missing from the index, classified by their own metadata. */
+    unindexed: {
+        records: number;
+        bytes: number;
+    };
+    pendingRemoved: number;
+    pendingRemaining: number;
+}
 export interface SessionHistorySnapshot {
     version: 1;
     sessionId: string;
@@ -25,6 +42,13 @@ export interface SessionHistorySummary {
     /** Exact assistant cwd only when every assistant agrees; no worktree inference. */
     workspace?: string;
 }
+export interface PreparedSessionHistory {
+    sessionId: string;
+    json: string;
+    digest: string;
+    summary: SessionHistorySummary;
+    stateVersion?: string;
+}
 export declare class FilesystemContentStore implements ContentStore {
     private readonly storageDir;
     private readonly blobsDir;
@@ -48,6 +72,7 @@ export declare class FilesystemContentStore implements ContentStore {
      * markers still reject. Reads keep treating any marker as unpublished.
      */
     private reclaimStalePending;
+    private reclaimAbandonedPending;
     private indexFileStamp;
     private readDiskIndex;
     private acquireIndexLock;
@@ -90,14 +115,33 @@ export declare class FilesystemContentStore implements ContentStore {
      */
     deleteUnreferenced(activeIds: Set<string>): Promise<number>;
     /**
+     * One migration per root. Blob-first deletion intentionally leaves the index
+     * as the crash-recovery journal until the final publication. Each short batch
+     * revalidates authoritative metadata under the normal cross-process lock.
+     * No request awaits this promise.
+     */
+    purgeLegacyArchives(): Promise<LegacyPurgeReport>;
+    /**
+     * True once this root's one-time legacy purge has finished, in this process or
+     * an earlier one. Until then the content index can still be very large, and
+     * every archive write republishes it.
+     */
+    get legacyPurgeComplete(): boolean;
+    private purgeLegacyArchivesExclusive;
+    /**
      * Return a serializable snapshot of all content records.
      * The dashboard uses this for the "raw" history view.
      */
     historySnapshot(): Promise<ContentStoreSnapshot>;
     /** Atomically replace the latest raw/projected view for one session. */
     saveSessionHistory(snapshot: SessionHistorySnapshot): Promise<void>;
+    /** Must be called under the owning session coordinator; no borrowed arrays escape. */
+    prepareSessionHistory(snapshot: SessionHistorySnapshot): PreparedSessionHistory;
+    scheduleSessionHistory(sessionId: string, capture: () => Promise<PreparedSessionHistory | undefined>, report: (error: unknown) => void): void;
+    flushSessionHistory(sessionId: string): Promise<void>;
+    private savePreparedSessionHistory;
     private saveSessionHistoryExclusive;
-    loadSessionHistory(sessionId: string): Promise<SessionHistorySnapshot | undefined>;
+    loadSessionHistory(sessionId: string, flush?: boolean): Promise<SessionHistorySnapshot | undefined>;
     listSessionHistories(resolveLegacyRevision?: (sessionId: string) => Promise<number>): Promise<SessionHistorySummary[]>;
     private listSessionHistoriesExclusive;
     private isSessionSnapshotPath;

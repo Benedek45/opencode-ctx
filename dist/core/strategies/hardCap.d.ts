@@ -23,5 +23,7 @@ export interface HardCapResult {
  * Force context under config.hardCap. No-op unless the estimated context exceeds
  * the cap, so on roomy windows (the common case) this never touches anything.
  */
-export declare function runHardCap(messages: NeutralMessage[], currentTurn: number, config: CoreConfig, state: CoreState, workspaceDir: string, tokenizer?: Tokenizer, nowMs?: number): HardCapResult;
+export declare function runHardCap(messages: NeutralMessage[], currentTurn: number, config: CoreConfig, state: CoreState, workspaceDir: string, tokenizer?: Tokenizer, nowMs?: number, 
+/** Exact pre-mask originals, so required protected content is never digested from placeholders. */
+sourceMessages?: NeutralMessage[]): HardCapResult;
 //# sourceMappingURL=hardCap.d.ts.map

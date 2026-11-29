@@ -27,6 +27,7 @@ export function createInitialState(sessionId) {
         nearDupeVersion: 2,
         maskDecisions: new Map(),
         hardCapDroppedIds: new Set(),
+        silentHardCapDroppedIds: new Set(),
         toolParameters: new Map(),
         toolIdList: [],
         messageIds: {

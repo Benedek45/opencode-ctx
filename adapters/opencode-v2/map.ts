@@ -27,6 +27,7 @@ import type {
   HostToolState,
   HostUserMessage,
 } from "../opencode/host-types.js";
+import { createHash } from "node:crypto";
 
 // ── Loose structural V2 shapes (authoritative types: @opencode/ai, @opencode/schema) ──
 
@@ -77,6 +78,125 @@ interface PartStash {
   /** Canonical host-normalized input/output at mapping time. */
   input?: Record<string, unknown>;
   output?: string;
+}
+
+// Tagged nodes avoid collisions with arbitrary provider JSON. String slices
+// refer to normalized output; input paths refer to the existing host input.
+type PayloadNode = ["value", unknown] | ["output", number, number]
+  | ["input", string[]] | ["object", Record<string, PayloadNode>]
+  | ["array", PayloadNode[]] | ["result"] | ["json-output"] | ["undefined"];
+interface CompactPayload {
+  version: 2;
+  template: PayloadNode;
+  inputDigest?: string;
+  outputDigest?: string;
+}
+const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+
+function compactStash(part: HostPart, stash: PartStash): CompactPayload | { version: 1; payload: PartStash } {
+  if (part.type === "text" || part.type === "reasoning") {
+    const { text: _text, ...extras } = stash.part!;
+    return { version: 2, template: ["value", { part: extras }] };
+  }
+  if (part.type !== "tool") return { version: 1, payload: structuredClone(stash) };
+  const tool = part as HostToolPart;
+  const output = stash.output;
+  const inputObjects = new Map<unknown, string[]>();
+  const remember = (value: unknown, path: string[]) => {
+    if (value !== null && (typeof value === "object" || typeof value === "string")) {
+      if (!inputObjects.has(value)) inputObjects.set(value, path);
+      if (typeof value === "object") for (const [key, child] of Object.entries(value)) remember(child, [...path, key]);
+    }
+  };
+  remember(tool.state.input, []);
+  const encode = (value: unknown, inMessage = false): PayloadNode => {
+    if (value === undefined) return ["undefined"];
+    if (inMessage && value === stash.result) return ["result"];
+    const inputPath = inputObjects.get(value);
+    if (inputPath) return ["input", inputPath];
+    if (Array.isArray(value)) return ["array", value.map(child => encode(child, inMessage))];
+    if (value !== null && typeof value === "object") {
+      return ["object", Object.fromEntries(Object.entries(value).map(([key, child]) => [key, encode(child, inMessage)]))];
+    }
+    return ["value", value];
+  };
+  let result = stash.result && encode(stash.result);
+  // JSON results normalize into exactly this JSON string. Reuse the whole
+  // normalized value (including escaped strings), rather than duplicating it.
+  const rawResult = stash.result?.result as { type?: string; value?: unknown } | undefined;
+  if (result?.[0] === "object" && rawResult && output !== undefined) {
+    const encoded = result[1].result;
+    if (encoded?.[0] === "object") {
+      if (rawResult.type === "text" && rawResult.value === output) encoded[1].value = ["output", 0, output.length];
+      else if (rawResult.type === "json" && JSON.stringify(rawResult.value) === output) encoded[1].value = ["json-output"];
+      else if (rawResult.type === "content" && Array.isArray(rawResult.value)) {
+        const value = encoded[1].value;
+        if (value?.[0] === "array") rawResult.value.forEach((item, index) => {
+          const node = value[1][index];
+          if (item?.type === "text" && typeof item.text === "string" && node?.[0] === "object") {
+            const start = output.indexOf(item.text);
+            if (start >= 0) node[1].text = ["output", start, item.text.length];
+          }
+        });
+      } else if (rawResult.type === "error") {
+        const error = rawResult.value as { error?: unknown };
+        const inner = error && typeof error === "object" && "error" in error ? error.error : rawResult.value;
+        const value = encoded[1].value;
+        const target = error && typeof error === "object" && "error" in error && value?.[0] === "object"
+          ? value[1].error : value;
+        if (inner === output) {
+          if (error && typeof error === "object" && "error" in error && value?.[0] === "object") value[1].error = ["output", 0, output.length];
+          else encoded[1].value = ["output", 0, output.length];
+        } else if (inner && typeof inner === "object" && (inner as { message?: unknown }).message === output && target?.[0] === "object") {
+          target[1].message = ["output", 0, output.length];
+        }
+      }
+    }
+  }
+  const template: Record<string, PayloadNode> = {};
+  if (stash.call) template.call = encode(stash.call);
+  if (result) template.result = result;
+  if (stash.resultMessage) template.resultMessage = encode(stash.resultMessage, true);
+  if (stash.resultInline) template.resultInline = ["value", true];
+  return {
+    version: 2, template: ["object", template],
+    inputDigest: digest(JSON.stringify(tool.state.input)),
+    ...(output === undefined ? {} : { outputDigest: digest(output) }),
+  };
+}
+
+function expandStash(part: HostPart, archive: CompactPayload): PartStash {
+  if (part.type === "text" || part.type === "reasoning") {
+    const stash = archive.template[1] as PartStash;
+    return { part: { ...stash.part!, text: (part as { text?: string }).text } };
+  }
+  if (part.type !== "tool") return archive.template[1] as PartStash;
+  const tool = part as HostToolPart;
+  const state = tool.state;
+  const output = state.status === "completed" ? state.output : state.status === "error" ? state.error : "";
+  let result: V2ContentPart | undefined;
+  const decode = (node: PayloadNode): any => {
+    switch (node[0]) {
+      case "value": return node[1];
+      case "undefined": return undefined;
+      case "output": return output.slice(node[1], node[1] + node[2]);
+      case "input": return node[1].reduce<any>((value, key) => value?.[key], state.input);
+      case "array": return node[1].map(decode);
+      case "object": return Object.fromEntries(Object.entries(node[1]).map(([key, child]) => [key, decode(child)]));
+      case "result": return result;
+      // If rewritten, the reconstructed old value is unused: rebuildToolResult
+      // replaces the whole result field. Do not parse arbitrary replacement text.
+      case "json-output": return archive.outputDigest === digest(output) ? JSON.parse(output) : undefined;
+    }
+  };
+  if (archive.template[0] !== "object") throw new Error("Invalid V2 tool payload template");
+  const fields = archive.template[1];
+  result = fields.result ? decode(fields.result) : undefined;
+  const stash = decode(archive.template) as PartStash;
+  stash.result = result;
+  stash.input = archive.inputDigest === digest(JSON.stringify(state.input)) ? state.input : undefined;
+  stash.output = archive.outputDigest === digest(output) ? output : undefined;
+  return stash;
 }
 
 interface EntryOrigin {
@@ -389,7 +509,7 @@ export function contextToHost(messages: ReadonlyArray<V2Message>, options: Conte
   for (const entry of entries) {
     entry.parts = entry.parts.map(part => {
       const payload = stash.get(part.id);
-      return payload ? { ...part, ctxV2: { version: 1, payload: structuredClone(payload) } } : part;
+      return payload ? { ...part, ctxV2: compactStash(part, payload) } : part;
     });
     origins.get(entry.info.id)!.raw = structuredClone(entry);
   }
@@ -397,8 +517,9 @@ export function contextToHost(messages: ReadonlyArray<V2Message>, options: Conte
 }
 
 function archivedStash(part: HostPart): PartStash | undefined {
-  const archive = (part as { ctxV2?: { version?: unknown; payload?: PartStash } }).ctxV2;
-  return archive?.version === 1 ? archive.payload : undefined;
+  const archive = (part as { ctxV2?: { version?: unknown; payload?: PartStash } | CompactPayload }).ctxV2;
+  if (archive?.version === 1) return (archive as { payload?: PartStash }).payload;
+  return archive?.version === 2 ? expandStash(part, archive as CompactPayload) : undefined;
 }
 
 function toolState(

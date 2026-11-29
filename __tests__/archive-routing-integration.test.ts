@@ -90,7 +90,7 @@ function compressionContext(sessionID: string): HostToolContext {
 }
 
 describe("OpenCode content archive integration", () => {
-  it("keeps raw and projected snapshots distinct and archives original tool output", async () => {
+  it("keeps raw and projected snapshots distinct without redundant raw archives", async () => {
     const storagePath = await tempPath();
     const sessionId = "archive-session";
     const originalOutput = "ORIGINAL-TOOL-OUTPUT\n" + "x".repeat(8_000);
@@ -123,7 +123,7 @@ describe("OpenCode content archive integration", () => {
     const toolOutputs = await store.list({ sessionId, kind: "tool-output", callId: "call-1" });
 
     expect(history).toBeDefined();
-    expect(rawMessages.length).toBe(entries.length);
+    expect(rawMessages).toHaveLength(0);
     const rawSnapshot = history!.rawEntries;
     const projectedSnapshot = history!.projectedEntries;
     const rawTool = rawSnapshot[1].parts[0] as { state: { output: string } };
@@ -131,8 +131,7 @@ describe("OpenCode content archive integration", () => {
     expect(rawTool.state.output).toBe(originalOutput);
     expect(projectedTool.state.output).not.toBe(originalOutput);
     expect(JSON.stringify(rawSnapshot)).not.toBe(JSON.stringify(projectedSnapshot));
-    expect(toolOutputs).toHaveLength(1);
-    expect(toolOutputs[0].data).toBe(originalOutput);
+    expect(toolOutputs).toHaveLength(0);
   });
 
   it("content-store failures do not break message transforms", async () => {

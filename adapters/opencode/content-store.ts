@@ -4,7 +4,7 @@
 
 import { readFile, writeFile, rename, mkdir, rm, readdir, stat, chmod, open } from "node:fs/promises";
 import { isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { Buffer } from "node:buffer";
 import type {
   ContentStore,
@@ -45,10 +45,15 @@ interface SharedContentStoreState {
   indexWriteChain: Promise<void>;
   contentWriteChain: Promise<void>;
   historyChain: Promise<void>;
+  historyWrites: Map<string, Promise<void>>;
+  historyJobs: Map<string, HistoryJob>;
+  historyBodies: Map<string, { digest: string; stamp: string }>;
   historyMetadata: Map<string, SessionHistoryMetadata>;
   indexStamp: string | null;
   pendingUpserts: Map<string, IndexEntry>;
   pendingDeletions: Set<string>;
+  legacyPurge?: Promise<LegacyPurgeReport>;
+  legacyPurgeComplete?: boolean;
 }
 
 /** Same-process instances targeting one directory must share one index view. */
@@ -64,6 +69,9 @@ function sharedState(storageDir: string): SharedContentStoreState {
       indexWriteChain: Promise.resolve(),
       contentWriteChain: Promise.resolve(),
       historyChain: Promise.resolve(),
+      historyWrites: new Map(),
+      historyJobs: new Map(),
+      historyBodies: new Map(),
       historyMetadata: new Map(),
       indexStamp: null,
       pendingUpserts: new Map(),
@@ -81,6 +89,16 @@ const INDEX_FILE = "content-index.json";
 const SNAPSHOTS_DIR = "session-snapshots";
 const PENDING_SUFFIX = ".pending";
 const PENDING_STALE_MS = 10 * 60_000;
+
+export interface LegacyPurgeReport {
+  removed: Record<string, { records: number; bytes: number }>;
+  remaining: Record<string, { records: number; bytes: number }>;
+  /** Legacy blobs that were missing from the index, classified by their own metadata. */
+  unindexed: { records: number; bytes: number };
+  pendingRemoved: number;
+  pendingRemaining: number;
+}
+const legacyKind = (kind: unknown): kind is string => kind === "history-message" || kind === "tool-output";
 
 function storageLayout(storageDir: string) {
   const blobsDir = join(storageDir, BLOBS_DIR);
@@ -112,11 +130,28 @@ export interface SessionHistorySummary {
   workspace?: string;
 }
 
+export interface PreparedSessionHistory {
+  sessionId: string;
+  json: string;
+  digest: string;
+  summary: SessionHistorySummary;
+  stateVersion?: string;
+}
+interface HistoryJob {
+  capture: () => Promise<PreparedSessionHistory | undefined>;
+  report: (error: unknown) => void;
+  timer?: ReturnType<typeof setTimeout>;
+  running?: Promise<void>;
+  requested: number;
+  completed: number;
+}
+
 /** Disposable v1 sidecar, tied to the exact snapshot inode/generation, not its name alone. */
 interface SessionHistoryMetadata {
   version: 1;
   stamp: string;
   summary?: SessionHistorySummary;
+  checkpoint?: { stateVersion?: string; updatedAt: number };
 }
 
 function snapshotStamp(info: NonNullable<Awaited<ReturnType<typeof stat>>>): string {
@@ -334,12 +369,29 @@ export class FilesystemContentStore implements ContentStore {
     await rm(path, { force: true });
   }
 
+  private async reclaimAbandonedPending(id: string): Promise<boolean> {
+    const path = pendingPath(this.blobsDir, id);
+    const info = await stat(path);
+    if (Date.now() - info.mtimeMs <= PENDING_STALE_MS) return false;
+    try {
+      const owner = JSON.parse(await readFile(path, "utf8")) as { pid?: number };
+      if (Number.isSafeInteger(owner?.pid) && owner.pid! > 0) {
+        try { process.kill(owner.pid!, 0); return false; }
+        catch (err) { if ((err as NodeJS.ErrnoException).code !== "ESRCH") return false; }
+      }
+    } catch (err) { if (!(err instanceof SyntaxError)) throw err; }
+    const current = await stat(path);
+    if (snapshotStamp(current) !== snapshotStamp(info)) return false;
+    await rm(path);
+    return true;
+  }
+
   private async indexFileStamp(): Promise<string | null> {
     try { return snapshotStamp(await stat(this.indexFile)); }
     catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return null; throw err; }
   }
 
-  private async readDiskIndex(): Promise<{ index: ContentIndex; stamp: string }> {
+  private async readDiskIndex(includePending = false): Promise<{ index: ContentIndex; stamp: string }> {
     // Read and stamp the same inode even if another publisher renames the path.
     const file = await open(this.indexFile, "r");
     try {
@@ -349,7 +401,7 @@ export class FilesystemContentStore implements ContentStore {
         throw new Error("content-store: malformed index");
       }
       const stamp = snapshotStamp(await file.stat());
-      for (const id of Object.keys(index.records)) {
+      for (const id of includePending ? [] : Object.keys(index.records)) {
         if (await this.isPending(id)) delete index.records[id];
       }
       return { index, stamp };
@@ -409,7 +461,7 @@ export class FilesystemContentStore implements ContentStore {
     }
   }
 
-  private async saveIndex(index: ContentIndex, publishedIds: readonly string[] = []): Promise<void> {
+  private async saveIndex(index: ContentIndex, publishedIds: readonly string[] = [], legacyDeletions?: ReadonlySet<string>): Promise<void> {
     const write = this.shared.indexWriteChain.then(async () => {
       const tmp = `${this.indexFile}.${randomUUID()}.tmp`;
       const release = await this.acquireIndexLock();
@@ -417,8 +469,8 @@ export class FilesystemContentStore implements ContentStore {
         const upserts = new Map(this.shared.pendingUpserts);
         const deletions = new Set(this.shared.pendingDeletions);
         let merged = index;
-        if (await this.indexFileStamp() !== this.shared.indexStamp) {
-          try { merged = (await this.readDiskIndex()).index; }
+        if (legacyDeletions || await this.indexFileStamp() !== this.shared.indexStamp) {
+          try { merged = (await this.readDiskIndex(!!legacyDeletions)).index; }
           catch (err) {
             if ((err as NodeJS.ErrnoException).code === "ENOENT") merged = { version: 1, records: {} };
             else if (err instanceof SyntaxError || (err as Error).message === "content-store: malformed index") {
@@ -429,11 +481,13 @@ export class FilesystemContentStore implements ContentStore {
             } else throw err;
           }
           for (const [id, entry] of upserts) merged.records[id] = entry;
-          for (const id of deletions) delete merged.records[id];
+          for (const id of deletions) {
+            if (!legacyDeletions?.has(id) || legacyKind(merged.records[id]?.kind)) delete merged.records[id];
+          }
         }
         // Serialize inside the chain so a concurrent mutation of the shared
         // in-memory index cannot be lost to out-of-order renames.
-        await writeFile(tmp, JSON.stringify(merged, null, 2), { encoding: "utf8", mode: 0o600 });
+        await writeFile(tmp, JSON.stringify(merged), { encoding: "utf8", mode: 0o600 });
         await chmod(tmp, 0o600);
         await rename(tmp, this.indexFile);
         for (const id of publishedIds) await rm(pendingPath(this.blobsDir, id), { force: true });
@@ -834,6 +888,149 @@ export class FilesystemContentStore implements ContentStore {
     return toRemove.length;
   }
 
+  /**
+   * One migration per root. Blob-first deletion intentionally leaves the index
+   * as the crash-recovery journal until the final publication. Each short batch
+   * revalidates authoritative metadata under the normal cross-process lock.
+   * No request awaits this promise.
+   */
+  purgeLegacyArchives(): Promise<LegacyPurgeReport> {
+    if (this.shared.legacyPurge) return this.shared.legacyPurge;
+    const operation = this.purgeLegacyArchivesExclusive();
+    this.shared.legacyPurge = operation;
+    void operation.then(() => { this.shared.legacyPurgeComplete = true; },
+      () => { this.shared.legacyPurge = undefined; });
+    return operation;
+  }
+
+  /**
+   * True once this root's one-time legacy purge has finished, in this process or
+   * an earlier one. Until then the content index can still be very large, and
+   * every archive write republishes it.
+   */
+  get legacyPurgeComplete(): boolean { return this.shared.legacyPurgeComplete === true; }
+
+  private async purgeLegacyArchivesExclusive(): Promise<LegacyPurgeReport> {
+    await this.ensureDir();
+    const marker = join(this.storageDir, "legacy-raw-archive-purge-v1.json");
+    try { return JSON.parse(await readFile(marker, "utf8")) as LegacyPurgeReport; }
+    catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+    const report: LegacyPurgeReport = { removed: {}, remaining: {}, unindexed: { records: 0, bytes: 0 }, pendingRemoved: 0, pendingRemaining: 0 };
+    // Unlike normal reads, retain indexed pending IDs: their index metadata is
+    // the only authority to classify them. Never infer kind from a filename.
+    let disk = JSON.parse(await readFile(this.indexFile, "utf8").catch(err => {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return '{"version":1,"records":{}}';
+      throw err;
+    })) as ContentIndex;
+    if (disk.version !== 1 || !disk.records || Array.isArray(disk.records)) throw new Error("content-store: malformed purge index");
+    let stamp = await this.indexFileStamp();
+    const ids = Object.keys(disk.records).filter(id => legacyKind(disk.records[id].kind));
+    const removed = new Set<string>();
+    for (let offset = 0; offset < ids.length; offset += 128) {
+      const operation = this.shared.contentWriteChain.then(async () => {
+        const release = await this.acquireIndexLock();
+        try {
+          const current = await this.indexFileStamp();
+          if (current !== stamp) {
+            disk = JSON.parse(await readFile(this.indexFile, "utf8")) as ContentIndex;
+            if (disk.version !== 1 || !disk.records || Array.isArray(disk.records)) throw new Error("content-store: malformed purge index");
+            stamp = current;
+          }
+          for (const id of ids.slice(offset, offset + 128)) {
+            validateBlobId(id);
+            const entry = disk.records[id];
+            if (!entry || !legacyKind(entry.kind)) continue;
+            if (await this.isPending(id)) {
+              // Preserve any potentially live publication. A later startup retries.
+              if (!await this.reclaimAbandonedPending(id)) continue;
+              report.pendingRemoved++;
+            }
+            await rm(blobPath(this.blobsDir, id), { force: true });
+            removed.add(id);
+            const count = report.removed[entry.kind] ??= { records: 0, bytes: 0 };
+            count.records++; count.bytes += entry.byteSize;
+          }
+        } finally { await release(); }
+      });
+      this.shared.contentWriteChain = operation.catch(() => undefined);
+      await operation;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    // Merge removals with foreign publications using the existing protocol.
+    const publication = this.shared.contentWriteChain.then(async () => {
+      const index = await this.loadIndex();
+      for (const id of removed) {
+        delete index.records[id];
+        this.shared.pendingUpserts.delete(id);
+        this.shared.pendingDeletions.add(id);
+      }
+      if (removed.size) await this.saveIndex(index, [], removed);
+    });
+    this.shared.contentWriteChain = publication.catch(() => undefined);
+    await publication;
+    const final: ContentIndex = (await this.readDiskIndex(true).catch(err => {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return { index: { version: 1, records: {} } as ContentIndex };
+      throw err;
+    })).index;
+    // Past cross-process lost updates left some blobs out of the index. A blob's
+    // own metadata classifies it: remove it only when that names an exact legacy
+    // kind. Unindexed compression archives (still readable by id) and files
+    // that do not parse as this blob are never touched.
+    const files = await readdir(this.blobsDir);
+    let visited = 0;
+    for (const file of files) {
+      if (!file.endsWith(".json")) continue;
+      const id = file.slice(0, -".json".length);
+      if (final.records[id]) continue;
+      try {
+        const path = blobPath(this.blobsDir, id);
+        const info = await stat(path);
+        const parsed = JSON.parse(await readFile(path, "utf8")) as { id?: unknown; metadata?: { kind?: unknown } } | null;
+        if (parsed?.id === id && legacyKind(parsed.metadata?.kind)) {
+          let abandoned = true;
+          if (await this.isPending(id)) {
+            abandoned = await this.reclaimAbandonedPending(id);
+            if (abandoned) report.pendingRemoved++;
+          }
+          if (abandoned) {
+            await rm(path, { force: true });
+            report.unindexed.records++; report.unindexed.bytes += info.size;
+          }
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT" && !(err instanceof SyntaxError)) throw err;
+      }
+      if (++visited % 64 === 0) await new Promise(resolve => setTimeout(resolve, 1));
+    }
+    // Only reclaim an old orphan marker if its blob is absent. An unclassified
+    // blob is never removed or accidentally made readable by this migration.
+    for (const file of files) {
+      if (!file.endsWith(PENDING_SUFFIX)) continue;
+      const id = file.slice(0, -PENDING_SUFFIX.length);
+      try {
+        validateBlobId(id);
+        const info = await stat(pendingPath(this.blobsDir, id));
+        let absent = false;
+        try { await stat(blobPath(this.blobsDir, id)); }
+        catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") absent = true; else throw err; }
+        if (absent && !final.records[id] && Date.now() - info.mtimeMs > PENDING_STALE_MS) {
+          if (await this.reclaimAbandonedPending(id)) report.pendingRemoved++;
+          else report.pendingRemaining++;
+        } else report.pendingRemaining++;
+      } catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+      await new Promise(resolve => setTimeout(resolve, 1));
+    }
+    for (const entry of Object.values(final.records)) {
+      const count = report.remaining[entry.kind ?? "(unknown)"] ??= { records: 0, bytes: 0 };
+      count.records++; count.bytes += entry.byteSize;
+    }
+    if (Object.keys(report.remaining).some(legacyKind)) throw new Error("content-store: legacy publications remain; retry cleanup on next startup");
+    const tmp = `${marker}.${randomUUID()}.tmp`;
+    await writeFile(tmp, JSON.stringify(report), { mode: 0o600 });
+    await rename(tmp, marker);
+    return report;
+  }
+
   // ── Snapshot API (dashboard-friendly) ────────────────────────────────────
 
   /**
@@ -851,24 +1048,110 @@ export class FilesystemContentStore implements ContentStore {
 
   /** Atomically replace the latest raw/projected view for one session. */
   async saveSessionHistory(snapshot: SessionHistorySnapshot): Promise<void> {
-    const operation = this.shared.historyChain.then(() => this.saveSessionHistoryExclusive(snapshot));
-    this.shared.historyChain = operation.catch(() => undefined);
-    await operation;
+    // Forced checkpoints supersede any capture waiting for this session's
+    // coordinator. Never await that capture from inside the coordinator.
+    const job = this.shared.historyJobs.get(snapshot.sessionId);
+    if (job?.timer) clearTimeout(job.timer);
+    this.shared.historyJobs.delete(snapshot.sessionId);
+    await this.savePreparedSessionHistory(this.prepareSessionHistory(snapshot));
   }
 
-  private async saveSessionHistoryExclusive(snapshot: SessionHistorySnapshot): Promise<void> {
+  /** Must be called under the owning session coordinator; no borrowed arrays escape. */
+  prepareSessionHistory(snapshot: SessionHistorySnapshot): PreparedSessionHistory {
     if (snapshot.summary?.workspace !== undefined && !validWorkspace(snapshot.summary.workspace)) {
       throw new Error("content-store: summary.workspace must be a normalized absolute directory (at most 4096 characters)");
     }
+    const raw = JSON.stringify(snapshot.rawEntries);
+    const projected = JSON.stringify(snapshot.projectedEntries);
+    const { rawEntries: _raw, projectedEntries: _projected, ...header } = snapshot;
+    return {
+      sessionId: snapshot.sessionId,
+      json: `${JSON.stringify(header).slice(0, -1)},"rawEntries":${raw},"projectedEntries":${projected}}`,
+      digest: createHash("sha256").update(raw).update("\0").update(projected).digest("hex"),
+      summary: historySummary(snapshot),
+      stateVersion: snapshot.stateVersion,
+    };
+  }
+
+  scheduleSessionHistory(
+    sessionId: string,
+    capture: () => Promise<PreparedSessionHistory | undefined>,
+    report: (error: unknown) => void,
+  ): void {
+    let job = this.shared.historyJobs.get(sessionId);
+    if (!job) {
+      job = { capture, report, requested: 0, completed: 0 };
+      this.shared.historyJobs.set(sessionId, job);
+    }
+    job.capture = capture; job.report = report; job.requested++;
+    // Fixed first-request deadline coalesces tool loops without starvation.
+    if (!job.timer && !job.running) {
+      job.timer = setTimeout(() => {
+        job!.timer = undefined;
+        void this.flushSessionHistory(sessionId).catch(report);
+      }, 250);
+      job.timer.unref?.();
+    }
+  }
+
+  async flushSessionHistory(sessionId: string): Promise<void> {
+    const job = this.shared.historyJobs.get(sessionId);
+    if (!job) return;
+    if (job.timer) { clearTimeout(job.timer); job.timer = undefined; }
+    if (job.running) return job.running;
+    job.running = (async () => {
+      while (job.completed !== job.requested && this.shared.historyJobs.get(sessionId) === job) {
+        const generation = job.requested;
+        const prepared = await job.capture();
+        if (this.shared.historyJobs.get(sessionId) !== job) return;
+        // Capture always takes the latest coordinated state. A newer request
+        // during I/O is captured again; only one immutable body is in flight.
+        if (prepared) await this.savePreparedSessionHistory(prepared);
+        job.completed = generation;
+      }
+      if (this.shared.historyJobs.get(sessionId) === job) this.shared.historyJobs.delete(sessionId);
+    })();
+    try { await job.running; }
+    catch (error) {
+      // Keep the latest capture retryable by explicit flush or a later request.
+      throw error;
+    } finally { job.running = undefined; }
+  }
+
+  private async savePreparedSessionHistory(prepared: PreparedSessionHistory): Promise<void> {
+    const id = prepared.sessionId;
+    const previous = this.shared.historyWrites.get(id) ?? Promise.resolve();
+    const operation = previous.then(() => this.saveSessionHistoryExclusive(prepared));
+    const settled = operation.catch(() => undefined);
+    this.shared.historyWrites.set(id, settled);
+    try { await operation; }
+    finally { if (this.shared.historyWrites.get(id) === settled) this.shared.historyWrites.delete(id); }
+  }
+
+  private async saveSessionHistoryExclusive(prepared: PreparedSessionHistory): Promise<void> {
     await this.ensureDir();
-    const path = this.sessionSnapshotPath(snapshot.sessionId);
+    const path = this.sessionSnapshotPath(prepared.sessionId);
+    const previous = this.shared.historyBodies.get(path);
+    const currentStamp = await stat(path).then(snapshotStamp).catch(err => {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw err;
+    });
+    if (previous?.digest === prepared.digest && previous.stamp === currentStamp) {
+      const metadata: SessionHistoryMetadata = {
+        version: 1, stamp: currentStamp!, summary: prepared.summary,
+        checkpoint: { stateVersion: prepared.stateVersion, updatedAt: prepared.summary.updatedAt },
+      };
+      await this.saveHistoryMetadata(path, metadata);
+      this.shared.historyMetadata.set(path, metadata);
+      return;
+    }
     const tmp = `${path}.${randomUUID()}.tmp`;
     let summary: SessionHistorySummary | undefined;
     let written: NonNullable<Awaited<ReturnType<typeof stat>>> | undefined;
     try {
       // Capture metadata from the same input as serialization, before yielding.
-      try { summary = historySummary(snapshot); } catch { /* exact history still wins */ }
-      await writeFile(tmp, JSON.stringify(snapshot), { encoding: "utf8", mode: 0o600 });
+      summary = prepared.summary;
+      await writeFile(tmp, prepared.json, { encoding: "utf8", mode: 0o600 });
       await chmod(tmp, 0o600);
       try { written = await stat(tmp); } catch { /* metadata is optional */ }
       await rename(tmp, path);
@@ -888,19 +1171,38 @@ export class FilesystemContentStore implements ContentStore {
         version: 1,
         stamp: snapshotStamp(published),
         summary,
+        checkpoint: { stateVersion: prepared.stateVersion, updatedAt: prepared.summary.updatedAt },
       };
+      this.shared.historyBodies.set(path, { digest: prepared.digest, stamp: metadata.stamp });
       this.shared.historyMetadata.set(path, metadata);
       await this.saveHistoryMetadata(path, metadata);
     } catch { /* listing repairs missing/stale metadata */ }
   }
 
-  async loadSessionHistory(sessionId: string): Promise<SessionHistorySnapshot | undefined> {
+  async loadSessionHistory(sessionId: string, flush = true): Promise<SessionHistorySnapshot | undefined> {
+    if (flush) {
+      await this.flushSessionHistory(sessionId);
+      await this.shared.historyWrites.get(sessionId);
+    }
     for (const path of [this.sessionSnapshotPath(sessionId), this.legacySessionSnapshotPath(sessionId)]) {
       try {
         const raw = await readFile(path, "utf8");
         const parsed = JSON.parse(raw) as SessionHistorySnapshot;
         if (parsed.version !== 1 || parsed.sessionId !== sessionId) continue;
         if (!Array.isArray(parsed.rawEntries) || !Array.isArray(parsed.projectedEntries)) continue;
+        try {
+          if ((await stat(`${path}.summary`)).size > 16_384) throw new Error("oversized history metadata");
+          const metadata = JSON.parse(await readFile(`${path}.summary`, "utf8")) as SessionHistoryMetadata;
+          if (metadata.version === 1 && metadata.stamp === snapshotStamp(await stat(path))
+            && metadata.summary?.sessionId === sessionId && metadata.checkpoint
+            && Number.isFinite(metadata.checkpoint.updatedAt)
+            && (metadata.checkpoint.stateVersion === undefined || typeof metadata.checkpoint.stateVersion === "string")) {
+            parsed.stateVersion = metadata.checkpoint.stateVersion;
+            parsed.updatedAt = metadata.checkpoint.updatedAt;
+            parsed.summary = { revision: metadata.summary.revision, tokenCount: metadata.summary.tokenCount,
+              ...(metadata.summary.workspace ? { workspace: metadata.summary.workspace } : {}) };
+          }
+        } catch { /* legacy/missing metadata: exact snapshot remains usable */ }
         return parsed;
       } catch { /* try the next compatible path */ }
     }
@@ -932,9 +1234,10 @@ export class FilesystemContentStore implements ContentStore {
       const path = join(this.snapshotsDir, file);
       try {
         const stamp = snapshotStamp(await stat(path));
-        let metadata = this.shared.historyMetadata.get(path);
-        if (metadata?.stamp !== stamp) {
-          metadata = undefined;
+        // A metadata-only checkpoint leaves the body inode unchanged. Always
+        // read the small sidecar so another process's revision is observable.
+        let metadata: SessionHistoryMetadata | undefined;
+        {
           try {
             const sidecar = `${path}.summary`;
             if ((await stat(sidecar)).size > 16_384) throw new Error("oversized history metadata");
@@ -951,10 +1254,21 @@ export class FilesystemContentStore implements ContentStore {
               metadata = { version: 1, stamp, summary: {
                 sessionId: s.sessionId, updatedAt: s.updatedAt, title: s.title,
                  revision: s.revision, messageCount: s.messageCount, tokenCount: s.tokenCount,
-                 ...(s.workspace ? { workspace: s.workspace } : {}),
-              } };
+               ...(s.workspace ? { workspace: s.workspace } : {}),
+               } };
+              if (parsed.checkpoint && Number.isFinite(parsed.checkpoint.updatedAt)
+                && (parsed.checkpoint.stateVersion === undefined || typeof parsed.checkpoint.stateVersion === "string")) {
+                metadata.checkpoint = { updatedAt: parsed.checkpoint.updatedAt, stateVersion: parsed.checkpoint.stateVersion };
+              }
             }
           } catch { /* legacy, corrupt, or stale sidecar: migrate below */ }
+          if (!metadata) {
+            // No usable sidecar. A result already derived from this exact
+            // snapshot generation (including "malformed") must not cost
+            // another full parse, e.g. when sidecar publication keeps failing.
+            const cached = this.shared.historyMetadata.get(path);
+            if (cached?.stamp === stamp) metadata = cached;
+          }
           if (!metadata) {
             metadata = { version: 1, stamp };
             try {

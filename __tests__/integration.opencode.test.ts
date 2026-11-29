@@ -30,6 +30,8 @@ const SESSION_ID = "integ-test-session-001";
 
 let _msgSeq = 1;
 let _callSeq = 1;
+// Two plugins built in the same millisecond must not share a storage root.
+let _pluginSeq = 0;
 
 function resetSeq(): void {
   _msgSeq = 1;
@@ -236,7 +238,7 @@ async function buildPlugin(ctxOptions: Record<string, unknown> = {}) {
   // We override the services by passing storagePath to a temp dir.
   // The plugin uses buildServices() internally; we can't inject directly,
   // but we can pass storagePath to redirect FilePersistence.
-  const tmpDir = `${process.env.TEMP ?? "/tmp"}/ctx-integ-test-${Date.now()}`;
+  const tmpDir = `${process.env.TEMP ?? "/tmp"}/ctx-integ-test-${Date.now()}-${++_pluginSeq}`;
   const options = { ctx: { storagePath: tmpDir, ...ctxOptions } };
   const hooks = await CtxPlugin({}, options) as Record<string, unknown>;
   return hooks;
@@ -521,6 +523,21 @@ describe("A2. model-specific context accounting", () => {
     expect(state?.tokenCalibration).toEqual({ ratio: 1, sampleCount: 0, modelKey: "anthropic\u0000claude-opus-4-6" });
     const switchedText = switched.messages.at(-1)?.parts.find(part => part.type === "text");
     expect(switchedText?.type === "text" ? switchedText.text : "").toContain("change unavailable");
+
+    // The measurement for the model that was left is kept, and switching back
+    // resumes from it instead of an uncorrected estimate.
+    const learned = state?.tokenCalibrationHistory?.find(entry => entry.modelKey === "openai\u0000gpt-5.6-sol");
+    expect(learned?.sampleCount).toBe(2);
+    const backUser = makeUser("switch back", sessionId);
+    if (backUser.info.role !== "user") throw new Error("fixture role");
+    backUser.info.model = { providerID: "openai", modelID: "gpt-5.6-sol" };
+    await transform({ sessionID: sessionId }, {
+      messages: [structuredClone(firstUser), structuredClone(response), structuredClone(claudeUser), backUser],
+    });
+    state = await persistence.load(sessionId);
+    expect(state?.tokenCalibration).toEqual({ ratio: learned!.ratio, sampleCount: 2, modelKey: "openai\u0000gpt-5.6-sol" });
+    // Claude was never measured here, so there is nothing to remember for it.
+    expect(state?.tokenCalibrationHistory).toBeUndefined();
   });
 
   it("isolates system prompts by session and preserves provider identity when the hook omits it", async () => {
@@ -1349,8 +1366,12 @@ describe("H. message-id tags and nudge delivery", () => {
       output: MessagesTransformOutput
     ) => Promise<void>;
 
+    // The pipeline orders messages by creation time, so the new request must be
+    // created after the session; created first, it sorted ahead of the session
+    // whenever the clock ticked in between and no nudge was attached.
+    const session = buildSession();
     const newUser = makeUser("New request", SESSION_ID);
-    const entries = [...buildSession(), newUser];
+    const entries = [...session, newUser];
     const firstOutput: MessagesTransformOutput = { messages: [...entries] };
     await transform({}, firstOutput);
 

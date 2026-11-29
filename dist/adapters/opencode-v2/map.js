@@ -18,6 +18,134 @@
 // messages. Original V2 objects are reused verbatim whenever context-manager did not change
 // a message, so provider metadata (encrypted reasoning, item ids, cache hints)
 // survives untouched.
+import { createHash } from "node:crypto";
+const digest = (text) => createHash("sha256").update(text).digest("hex");
+function compactStash(part, stash) {
+    if (part.type === "text" || part.type === "reasoning") {
+        const { text: _text, ...extras } = stash.part;
+        return { version: 2, template: ["value", { part: extras }] };
+    }
+    if (part.type !== "tool")
+        return { version: 1, payload: structuredClone(stash) };
+    const tool = part;
+    const output = stash.output;
+    const inputObjects = new Map();
+    const remember = (value, path) => {
+        if (value !== null && (typeof value === "object" || typeof value === "string")) {
+            if (!inputObjects.has(value))
+                inputObjects.set(value, path);
+            if (typeof value === "object")
+                for (const [key, child] of Object.entries(value))
+                    remember(child, [...path, key]);
+        }
+    };
+    remember(tool.state.input, []);
+    const encode = (value, inMessage = false) => {
+        if (value === undefined)
+            return ["undefined"];
+        if (inMessage && value === stash.result)
+            return ["result"];
+        const inputPath = inputObjects.get(value);
+        if (inputPath)
+            return ["input", inputPath];
+        if (Array.isArray(value))
+            return ["array", value.map(child => encode(child, inMessage))];
+        if (value !== null && typeof value === "object") {
+            return ["object", Object.fromEntries(Object.entries(value).map(([key, child]) => [key, encode(child, inMessage)]))];
+        }
+        return ["value", value];
+    };
+    let result = stash.result && encode(stash.result);
+    // JSON results normalize into exactly this JSON string. Reuse the whole
+    // normalized value (including escaped strings), rather than duplicating it.
+    const rawResult = stash.result?.result;
+    if (result?.[0] === "object" && rawResult && output !== undefined) {
+        const encoded = result[1].result;
+        if (encoded?.[0] === "object") {
+            if (rawResult.type === "text" && rawResult.value === output)
+                encoded[1].value = ["output", 0, output.length];
+            else if (rawResult.type === "json" && JSON.stringify(rawResult.value) === output)
+                encoded[1].value = ["json-output"];
+            else if (rawResult.type === "content" && Array.isArray(rawResult.value)) {
+                const value = encoded[1].value;
+                if (value?.[0] === "array")
+                    rawResult.value.forEach((item, index) => {
+                        const node = value[1][index];
+                        if (item?.type === "text" && typeof item.text === "string" && node?.[0] === "object") {
+                            const start = output.indexOf(item.text);
+                            if (start >= 0)
+                                node[1].text = ["output", start, item.text.length];
+                        }
+                    });
+            }
+            else if (rawResult.type === "error") {
+                const error = rawResult.value;
+                const inner = error && typeof error === "object" && "error" in error ? error.error : rawResult.value;
+                const value = encoded[1].value;
+                const target = error && typeof error === "object" && "error" in error && value?.[0] === "object"
+                    ? value[1].error : value;
+                if (inner === output) {
+                    if (error && typeof error === "object" && "error" in error && value?.[0] === "object")
+                        value[1].error = ["output", 0, output.length];
+                    else
+                        encoded[1].value = ["output", 0, output.length];
+                }
+                else if (inner && typeof inner === "object" && inner.message === output && target?.[0] === "object") {
+                    target[1].message = ["output", 0, output.length];
+                }
+            }
+        }
+    }
+    const template = {};
+    if (stash.call)
+        template.call = encode(stash.call);
+    if (result)
+        template.result = result;
+    if (stash.resultMessage)
+        template.resultMessage = encode(stash.resultMessage, true);
+    if (stash.resultInline)
+        template.resultInline = ["value", true];
+    return {
+        version: 2, template: ["object", template],
+        inputDigest: digest(JSON.stringify(tool.state.input)),
+        ...(output === undefined ? {} : { outputDigest: digest(output) }),
+    };
+}
+function expandStash(part, archive) {
+    if (part.type === "text" || part.type === "reasoning") {
+        const stash = archive.template[1];
+        return { part: { ...stash.part, text: part.text } };
+    }
+    if (part.type !== "tool")
+        return archive.template[1];
+    const tool = part;
+    const state = tool.state;
+    const output = state.status === "completed" ? state.output : state.status === "error" ? state.error : "";
+    let result;
+    const decode = (node) => {
+        switch (node[0]) {
+            case "value": return node[1];
+            case "undefined": return undefined;
+            case "output": return output.slice(node[1], node[1] + node[2]);
+            case "input": return node[1].reduce((value, key) => value?.[key], state.input);
+            case "array": return node[1].map(decode);
+            case "object": return Object.fromEntries(Object.entries(node[1]).map(([key, child]) => [key, decode(child)]));
+            case "result": return result;
+            // If rewritten, the reconstructed old value is unused: rebuildToolResult
+            // replaces the whole result field. Do not parse arbitrary replacement text.
+            case "json-output": return archive.outputDigest === digest(output) ? JSON.parse(output) : undefined;
+        }
+    };
+    if (archive.template[0] !== "object")
+        throw new Error("Invalid V2 tool payload template");
+    const fields = archive.template[1];
+    result = fields.result ? decode(fields.result) : undefined;
+    const stash = decode(archive.template);
+    stash.result = result;
+    stash.input = archive.inputDigest === digest(JSON.stringify(state.input)) ? state.input : undefined;
+    stash.output = archive.outputDigest === digest(output) ? output : undefined;
+    return stash;
+}
 const ZERO_TOKENS = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
 const CHECKPOINT_PREFIX = "<conversation-checkpoint>";
 // ── Shared helpers ────────────────────────────────────────────────────────────
@@ -309,7 +437,7 @@ export function contextToHost(messages, options) {
     for (const entry of entries) {
         entry.parts = entry.parts.map(part => {
             const payload = stash.get(part.id);
-            return payload ? { ...part, ctxV2: { version: 1, payload: structuredClone(payload) } } : part;
+            return payload ? { ...part, ctxV2: compactStash(part, payload) } : part;
         });
         origins.get(entry.info.id).raw = structuredClone(entry);
     }
@@ -317,7 +445,9 @@ export function contextToHost(messages, options) {
 }
 function archivedStash(part) {
     const archive = part.ctxV2;
-    return archive?.version === 1 ? archive.payload : undefined;
+    if (archive?.version === 1)
+        return archive.payload;
+    return archive?.version === 2 ? expandStash(part, archive) : undefined;
 }
 function toolState(status, input, output, title, time) {
     return status === "completed"

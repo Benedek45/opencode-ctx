@@ -744,8 +744,11 @@ describe("hard cap mechanical floor", () => {
     expect(res.fired).toBe(true);
     expect(res.droppedCount).toBeGreaterThan(0);
     expect(state.hardCapDroppedIds.size).toBe(res.droppedCount);
-    // estimateContextTokens excludes isIgnored → reflects the post-drop context.
-    expect(estimateContextTokens(res.messages, tok)).toBeLessThanOrEqual(hardCap);
+    // The protected recent suffix alone fills this cap. Unlike the old silent
+    // deletion, a visible gap has a real cost and cannot be discarded to fit.
+    expect(res.underCap).toBe(false);
+    expect(estimateContextTokens(res.messages, tok)).toBeGreaterThan(hardCap);
+    expect(JSON.stringify(res.messages)).toContain("EMERGENCY CONTEXT GAP");
     // the most-recent message is preserved.
     expect(state.hardCapDroppedIds.has(lastId)).toBe(false);
   });

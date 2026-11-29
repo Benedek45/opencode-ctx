@@ -17,6 +17,7 @@ export interface ContextTokenMetrics {
   addedTokens?: number;
   targetTokens: number;
   tokensToRemove: number;
+  emergency?: { count: number; sourceTokens: number };
 }
 
 /**
@@ -44,7 +45,9 @@ export function buildContextStatusText(metrics: ContextTokenMetrics, canCompress
     ? " This is advisory guidance, not a mandatory rule; compress eligible stable ranges when the quality tradeoff is worthwhile."
     : "";
   const model = metrics.modelKey ? ` for ${metrics.modelKey.replace("\u0000", "/")}` : "";
-  return `[Context status${model}, model-specific estimate: ~${metrics.currentTokens.toLocaleString()} tokens; ${delta}; advisory compression target <=${metrics.targetTokens.toLocaleString()}; ${progress}.${guidance}]`;
+  const emergency = metrics.emergency?.count
+    ? ` Emergency blocks: ${metrics.emergency.count}; ~${metrics.emergency.sourceTokens} archived source tokens.` : "";
+  return `[Context status${model}, model-specific estimate: ~${metrics.currentTokens.toLocaleString()} tokens; ${delta}; advisory compression target <=${metrics.targetTokens.toLocaleString()}; ${progress}.${guidance}${emergency}]`;
 }
 
 /** Metadata only: no source content, guesses about completion, or guard bypass. */
@@ -55,7 +58,9 @@ export function buildCompressionGuidance(report: CompressionCandidateReport): st
   }
   const candidates = report.candidates.map(c =>
     `${c.startRef}..${c.endRef} (${c.messageIds.length} messages, ~${c.sourceTokens.toLocaleString()} visible source tokens)`);
-  return `Age/structure-eligible candidates: ${candidates.join("; ")}. Summarize only a section whose role you understand, preserving constraints, unresolved work and source-attributed facts. Source size is not guaranteed net savings. Use ctx_compression_status to refresh eligibility after changes; do not repeat a rejected range unchanged.`;
+  const more = (report.totalCandidates ?? report.candidates.length) - report.candidates.length;
+  const scope = more > 0 ? ` (largest ${report.candidates.length} of ${report.candidates.length + more})` : "";
+  return `Age/structure-eligible candidates${scope}: ${candidates.join("; ")}. Summarize only a section whose role you understand, preserving constraints, unresolved work and source-attributed facts. Source size is not guaranteed net savings. Use ctx_compression_status to refresh eligibility after changes; do not repeat a rejected range unchanged.`;
 }
 
 /**

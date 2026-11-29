@@ -25,8 +25,11 @@ export function retainedBytes(value) {
             return bytes;
         }
         let bytes = 64;
-        for (const [key, entry] of Object.entries(item))
-            bytes += key.length * 2 + 16 + visit(entry);
+        for (const key in item) {
+            if (Object.prototype.hasOwnProperty.call(item, key)) {
+                bytes += key.length * 2 + 16 + visit(item[key]);
+            }
+        }
         return bytes;
     };
     return visit(value);

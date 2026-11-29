@@ -10,7 +10,10 @@ export interface CompressionCandidate {
     sourceTokens: number;
 }
 export interface CompressionCandidateReport {
+    /** The largest ranges that pass the estimate, largest first. */
     candidates: CompressionCandidate[];
+    /** All ranges that pass the estimate, including those not listed in `candidates`. */
+    totalCandidates?: number;
     /** Visible eligible tokens across all ranges, including ranges below the savings gate. */
     eligibleTokens: number;
     /** Visible tokens excluded by structural or recency protection. */
@@ -22,7 +25,7 @@ export interface CompressionCandidateReport {
 /**
  * Supply the complete visible conversation, not a selected suffix: request ages
  * deliberately use exactly the transaction validator's full-input basis.
- * Returns at most three oldest stable contiguous ranges. Source estimates exclude
+ * Returns at most three stable contiguous ranges, largest first. Source estimates exclude
  * hidden originals; validation still uses its historical block source accounting.
  * A real summary must be preflighted again: its size and retained facts can fail
  * the savings gate even when this minimal-summary estimate passes.
