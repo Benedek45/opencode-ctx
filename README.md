@@ -66,10 +66,12 @@ before relying on it.
 - **Model-driven compression.** The model gets `compress` (summarize one or more
   `mNNNN`/`bN` ranges) and `compress_message` (summarize individual messages)
   tools. Compression is never auto-fired: the plugin shows the model an estimated
-  context status every request and nudges it as the context grows.
+  context status every request, suggests the three largest compressible ranges,
+  and nudges it as the context grows.
 - **Mechanical pruning.** A cache-aware cascade of exact dedup, stale-error purge,
   near-duplicate (SimHash) dedup, and observation masking/offloading of large old
   tool outputs, with a hard cap as the last backstop. Recent turns are protected.
+  Spans the hard cap removes become restorable emergency blocks, never silent gaps.
 - **Durable archives.** Every compression block writes immutable, digest-verified
   archives of its exact sources and its summary. `/ctx-decompress` restores the
   original messages even after OpenCode's native compaction.
@@ -463,7 +465,7 @@ A complete example with most options:
       "lowerThreshold": 150000,
       "midSoftNudge": 250000,
       "upperThreshold": 400000,
-      "safetyCap": "95%:30000"
+      "safetyCap": "90%:30000"
     }
   }
 }
@@ -492,14 +494,14 @@ A complete example with most options:
 | `cachePrune.afterTtl` | boolean | true | Run dedup/stale-error after the session has been idle past `ttlSeconds` |
 | `cachePrune.ttlSeconds` | number | 360 | Idle TTL for dedup/stale-error pruning (6 minutes) |
 | `nearDupe.enabled` | boolean | true | Run SimHash near-duplicate dedup (stateless tools only) alongside exact-match dedup |
-| `hardCap` | number \| `"X%"` | `"92%"` | Mechanical cap; reports when protected/recent content makes the target impossible |
+| `hardCap` | number \| `"X%"` | `"92%"` | Mechanical cap; removed spans become restorable emergency blocks; reports when protected/recent content makes the target impossible |
 | `summarization.appendOnly` | boolean | true | Keep earlier summaries byte-stable unless consolidation is requested |
 | `summarization.preserveUserMessages` | boolean | false | Preserve selected user messages verbatim in summaries |
 | `summarization.preserveProtectTags` | boolean | true | Preserve `<protect>...</protect>` text verbatim |
 | `summarization.protectedToolGlobs` | string[] | `[]` | Tool outputs mechanically copied into summaries |
 | `summarization.protectedFilePathGlobs` | string[] | `[]` | File-affecting tool outputs mechanically copied into summaries |
 | `summarization.minNetSavingsTokens` | number | 0 | Minimum net source-minus-summary token savings |
-| `contentStore.enabled` | boolean | true | Persist immutable source/tool/history records and current snapshots |
+| `contentStore.enabled` | boolean | true | Persist latest session history checkpoints and dashboard listing; compression archives are always written |
 | `routing.mode` | `"off"` \| `"advise"` \| `"enforce"` | `"off"` | Pre-tool policy; enforce denies only deterministic floods |
 | `controlServer.enabled` | boolean | false | Start the authenticated loopback dashboard |
 | `controlServer.host` | string | `"127.0.0.1"` | Loopback bind; non-loopback values are rejected |
@@ -513,7 +515,7 @@ A complete example with most options:
 | `nudges.midSoftNudge` | number \| `"X%"` | 250000 | Mid-soft nudge threshold |
 | `nudges.upperThreshold` | number \| `"X%"` | 400000 | Strong nudge / quality-trigger threshold |
 | `nudges.maskTriggerThreshold` | number \| `"X%"` | 150000 | Observation-masking trigger threshold |
-| `nudges.safetyCap` | string | `"95%:30000"` | Safety cap (non-blocking; escalates aggressiveness). `"X%"` = X% of the window; `"X%:N"` = the earlier of X% and N tokens of headroom |
+| `nudges.safetyCap` | string | `"90%:30000"` | Safety cap (non-blocking; escalates aggressiveness). `"X%"` = X% of the window; `"X%:N"` = the earlier of X% and N tokens of headroom |
 | `storagePath` | string | XDG_DATA_HOME/opencode/storage | Directory for sidecar state files |
 | `providers.<providerID>` | object | — | Per-provider override layer (same keys as above, plus `modelContextLimit`) |
 | `models.<modelID>` | object | — | Per-model override layer, applied after the provider layer |
@@ -544,9 +546,14 @@ Mechanical pruning and tier economics operate on the visible automatic projectio
 not on originals already replaced by active summaries/catalogs. Zero-usage assistant
 stubs no longer turn a warm cache signal cold. Exact originals stay recoverable.
 
-The plugin does not rewrite OpenCode's stored transcript or implement incremental
-archive storage, so very large host histories and repeated full snapshot writes
-remain known costs. Restart OpenCode at a safe idle time after updating the plugin.
+The latest-history checkpoint of a session is written shortly after a request
+instead of during it, one session at a time and only when its content changed,
+so a large chat no longer delays its own requests or other chats. If the process
+is killed in that moment the checkpoint is one request old; plugin state is
+saved immediately and the next request supplies the full history again. The
+plugin does not rewrite OpenCode's stored transcript, so a very large host history
+is still read in full on every request. Restart OpenCode at a safe idle time after
+updating the plugin.
 
 The two automation switches are independent. With `automaticPruning: false`,
 the next projection restores content hidden by persisted mechanical decisions and
@@ -584,8 +591,12 @@ In `auto` mode Claude uses `@anthropic-ai/tokenizer` when installed; every model
 then calibrates independently against total provider-reported usage (uncached
 input plus cache read/write). Calibration is
 matched to the exact prior outbound request through assistant `parentID`, consumed
-once, and reset together with the request-delta baseline whenever provider/model
-changes. The compression target is the lower nudge threshold, clamped to 75% of
+once, and kept per model. When the provider/model changes, the request-delta
+baseline resets and the estimate starts from the correction this session measured
+for that model earlier, or else from the one another session measured for it
+(`<storagePath>/ctx-calibration.json`), so the first request after a switch is not
+an uncorrected count. The session's own first provider report then replaces a
+borrowed correction. The compression target is the lower nudge threshold, clamped to 75% of
 the earliest safety/policy ceiling for small windows. The changing status is
 tail-only but necessarily changes the current request tail's prompt-cache bytes.
 
@@ -652,8 +663,9 @@ a restart.
 
 State is stored at `<storagePath>/ctx/<sessionId>.json`. Writes are atomic
 (temp file + rename). Maps and Sets are serialized as arrays. Immutable archive
-records live under `<storagePath>/content-blobs/`; current raw/projected session
-snapshots live under `<storagePath>/session-snapshots/` and are replaced atomically.
+records (compression sources and summaries, handoff seeds) live under
+`<storagePath>/content-blobs/`; current raw/projected session snapshots live under
+`<storagePath>/session-snapshots/` and are replaced atomically.
 
 ### Compression and recovery
 
@@ -662,6 +674,15 @@ snapshots live under `<storagePath>/session-snapshots/` and are replaced atomica
 - `compress_message` accepts individual message summaries in one transaction.
 - Blocks retain direct/effective source IDs and parent/child graph edges. A nested
   block deactivates consumed children without deleting them.
+- When a target contains an existing block, that block's summary is kept verbatim
+  inside the new one by default. The model can instead list it in the item's
+  `rewriteBlockIds` and write one consolidated summary; the old summary and all
+  originals stay archived, and decompressing the new block brings the old one back.
+- When the hard cap still has to remove messages, it removes the oldest contiguous
+  spans and turns each into an emergency block: the originals are archived, and
+  the model sees a mechanical digest (the users' text, tools and files touched)
+  that says no model summary exists. If the archive cannot be written, a visible
+  gap notice is shown and the next request retries.
 - `/ctx-decompress [bN]` restores exact archived host messages even after native
   compaction. `/ctx-recompress [bN]` re-applies an existing summary without a
   second model call.
@@ -856,6 +877,31 @@ Offload directories are created/tightened to 0700 and files atomically published
 as 0600. Workspace/system-temp ancestors are untouched; existing logs are tightened
 to 0600 on append. Snapshots, dashboard bootstrap HTML, migration backups and
 portable exports already use owner-only writes.
+
+### v1.0.3 storage and recovery notes
+
+Earlier versions wrote every raw message and tool output to `content-blobs/` as a
+separate record that nothing read back, often in several versions per message.
+v1.0.3 no longer writes them. On the first startup a background, resumable cleanup
+removes exactly those records (`history-message` and `tool-output`, indexed or
+identified by their own metadata) and reclaims abandoned `.pending` markers;
+compression archives, handoff seeds, snapshots and unknown files are never touched.
+Depending on history this can free many gigabytes. Failures are logged and retried
+on a later startup; `<storagePath>/legacy-raw-archive-purge-v1.json` contains the
+completion report.
+
+V2 recovery payloads now store only what cannot be rebuilt from the host part:
+tool inputs and outputs are referenced with a digest instead of copied, media and
+opaque parts keep their full payload, and older snapshots still load. Snapshots
+shrink as each session is next written.
+
+Messages that earlier versions dropped silently at the hard cap are converted into
+emergency blocks on a later request, as cold catalog entries so the context does
+not grow. `/ctx-decompress bN` restores them.
+
+Known gap: nudges are attached when a new user turn starts. A single turn whose
+tool loop grows the context from below the lowest nudge threshold past the hard
+cap reaches the cap without a nudge first; the removed spans are still archived.
 
 ## Releasing
 
