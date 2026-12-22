@@ -531,6 +531,10 @@ export async function CtxPlugin(_input, options) {
                 sampleCount: measured ? prior.sampleCount + 1 : 1,
                 modelKey: key,
             };
+            // The next status subtracts this from its own estimate. Using the provider's
+            // count here would report the estimate's error as a change in size.
+            if (immediate)
+                metrics.lastRequestTokens = Math.round(estimate * data.state.tokenCalibration.ratio);
             calibrationPriors.record(key, data.state.tokenCalibration.ratio, data.state.tokenCalibration.sampleCount, estimate);
             const systemTokens = Math.ceil(data.baseSystemPromptTokens * data.state.tokenCalibration.ratio);
             data.config.systemPromptTokens = systemTokens;
@@ -865,11 +869,16 @@ export async function CtxPlugin(_input, options) {
         data.updatedAt = Date.now();
         monitor?.decisions(sessionId, decisionStamp(data.state));
         if (request) {
+            const deliveredTokens = estimateContextTokens(toNeutral(providerSafeEntries, data.state), data.tokenizer) + data.baseSystemPromptTokens;
+            monitor?.delivered(sessionId, {
+                counted: data.state.contextTokenMetrics.lastRequestTokens ?? 0,
+                sent: deliveredTokens * data.state.tokenCalibration.ratio,
+            });
             data.state.contextTokenMetrics.pendingCalibration = {
                 modelKey: modelKey(data),
                 requestMessageId: request.id,
                 responseMessageId: data.state.turnBasis?.pendingAssistantId,
-                baseEstimatedTokens: estimateContextTokens(toNeutral(providerSafeEntries, data.state), data.tokenizer) + data.baseSystemPromptTokens,
+                baseEstimatedTokens: deliveredTokens,
             };
         }
         // Persist before releasing the per-session coordinator. This prevents a

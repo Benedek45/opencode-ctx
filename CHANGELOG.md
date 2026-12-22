@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.6
+
+- Send the shortened input of finished `compress` calls. Since 1.0.4 the plugin counted
+  each summary once but still sent it twice, because edited inputs of completed tool
+  calls were dropped on the way back to the host.
+- Compare the context status with the plugin's own measure of the previous request, so
+  "since prior request" no longer reports the estimate's error as a change in size.
+- The health monitor reports when text the plugin removed is still being sent.
+
 ## 1.0.5
 
 - Keep the status note on earlier user messages. It used to move to each new message,

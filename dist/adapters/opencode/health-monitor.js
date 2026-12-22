@@ -139,6 +139,15 @@ export class HealthMonitor {
             this.raise(sessionId, "estimate-off", "The plugin's size estimate is far from the real request size.", `Latest request: ${thousands(expected)} estimated, ${thousands(actual)} reported by the provider.`);
         }
     }
+    /** Compare the size the plugin counted with the messages it handed to the host. */
+    delivered(sessionId, sample) {
+        const { counted, sent } = sample;
+        const session = this.session(sessionId);
+        remember(session.lostEdits, counted > 0 && sent - counted > Math.max(5_000, sent * 0.05), 3);
+        if (countTrue(session.lostEdits) === 3) {
+            this.raise(sessionId, "lost-edit", "Some text the plugin removed is still being sent.", `Latest request: ${thousands(counted)} counted, ${thousands(sent)} sent.`);
+        }
+    }
     /** The hard cap removed messages without a model-written summary. */
     cut(sessionId) {
         const session = this.session(sessionId);
@@ -212,7 +221,7 @@ export class HealthMonitor {
     }
     session(sessionId) {
         const session = this.sessions.get(sessionId) ?? {
-            stamp: "", readsCache: false, rewrites: [], cache: [], estimates: [], slow: [], cuts: [], archivesCheckedAt: -Infinity,
+            stamp: "", readsCache: false, rewrites: [], cache: [], estimates: [], lostEdits: [], slow: [], cuts: [], archivesCheckedAt: -Infinity,
         };
         setNewest(this.sessions, sessionId, session, MAX_SESSIONS);
         return session;

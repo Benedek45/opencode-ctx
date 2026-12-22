@@ -393,6 +393,9 @@ export function stripForeignProviderMetadata(entries, currentProviderId) {
     });
     return changed ? result : entries;
 }
+function isRecord(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 /**
  * Apply neutral mutations to an original entry.
  * Rebuilds the parts array, applying output/input replacements from the neutral model.
@@ -435,6 +438,8 @@ function applyMutationsToEntry(original, neutral) {
                     ? `\n${descriptions.map(image => image.description).join("\n")}` : "";
                 const newState = {
                     ...tp.state,
+                    // Shortened inputs of finished calls (core/compress/callInputs.ts).
+                    ...(isRecord(neutralTool.input) ? { input: neutralTool.input } : {}),
                     output: neutralTool.output + appended,
                     ...(descriptions?.length ? { ctxImageDescriptions: descriptions } : {}),
                 };
@@ -450,9 +455,7 @@ function applyMutationsToEntry(original, neutral) {
                 // be a JSON object. The stale-error strategy stores a string placeholder
                 // in the neutral model; wrap it so the re-fed host part stays provider-valid.
                 const replaced = neutralTool.input;
-                const hostInput = replaced !== null && typeof replaced === "object" && !Array.isArray(replaced)
-                    ? replaced
-                    : { note: String(replaced) };
+                const hostInput = isRecord(replaced) ? replaced : { note: String(replaced) };
                 const newState = {
                     ...tp.state,
                     input: hostInput,

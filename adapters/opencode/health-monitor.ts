@@ -9,7 +9,7 @@ import type { CoreState } from "../../types/state.js";
 export type HealthFailure = "unmanaged-request" | "unsaved-state" | "failed-archive";
 export type HealthCode = HealthFailure
   | "prompt-rewrite" | "cache-miss" | "frequent-pruning" | "estimate-off"
-  | "uncounted-text" | "repeated-cuts" | "missing-archive" | "slow";
+  | "uncounted-text" | "lost-edit" | "repeated-cuts" | "missing-archive" | "slow";
 
 export interface HealthFinding {
   code: HealthCode;
@@ -49,6 +49,7 @@ interface SessionHealth {
   rewrites: boolean[];
   cache: Array<"hit" | PromptChange>;
   estimates: boolean[];
+  lostEdits: boolean[];
   slow: boolean[];
   cuts: number[];
   archivesCheckedAt: number;
@@ -200,6 +201,17 @@ export class HealthMonitor {
     }
   }
 
+  /** Compare the size the plugin counted with the messages it handed to the host. */
+  delivered(sessionId: string, sample: { counted: number; sent: number }): void {
+    const { counted, sent } = sample;
+    const session = this.session(sessionId);
+    remember(session.lostEdits, counted > 0 && sent - counted > Math.max(5_000, sent * 0.05), 3);
+    if (countTrue(session.lostEdits) === 3) {
+      this.raise(sessionId, "lost-edit", "Some text the plugin removed is still being sent.",
+        `Latest request: ${thousands(counted)} counted, ${thousands(sent)} sent.`);
+    }
+  }
+
   /** The hard cap removed messages without a model-written summary. */
   cut(sessionId: string): void {
     const session = this.session(sessionId);
@@ -281,7 +293,7 @@ export class HealthMonitor {
 
   private session(sessionId: string): SessionHealth {
     const session = this.sessions.get(sessionId) ?? {
-      stamp: "", readsCache: false, rewrites: [], cache: [], estimates: [], slow: [], cuts: [], archivesCheckedAt: -Infinity,
+      stamp: "", readsCache: false, rewrites: [], cache: [], estimates: [], lostEdits: [], slow: [], cuts: [], archivesCheckedAt: -Infinity,
     };
     setNewest(this.sessions, sessionId, session, MAX_SESSIONS);
     return session;

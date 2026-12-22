@@ -111,6 +111,15 @@ describe("HealthMonitor", () => {
     expect(uncounted.codes()).toEqual(["uncounted-text"]);
   });
 
+  it("reports edits that never reach the request", () => {
+    const { monitor, codes } = setup();
+    for (let i = 0; i < 5; i++) monitor.delivered(ID, { counted: 100_000, sent: 103_000 });
+    for (let i = 0; i < 2; i++) monitor.delivered(ID, { counted: 100_000, sent: 140_000 });
+    expect(codes()).toEqual([]);
+    monitor.delivered(ID, { counted: 100_000, sent: 140_000 });
+    expect(codes()).toEqual(["lost-edit"]);
+  });
+
   it("reports repeated cuts, slow requests, missing archives and failures", () => {
     const { clock, monitor, codes } = setup();
     monitor.cut(ID);

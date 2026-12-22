@@ -1,6 +1,6 @@
 import type { CoreState } from "../../types/state.js";
 export type HealthFailure = "unmanaged-request" | "unsaved-state" | "failed-archive";
-export type HealthCode = HealthFailure | "prompt-rewrite" | "cache-miss" | "frequent-pruning" | "estimate-off" | "uncounted-text" | "repeated-cuts" | "missing-archive" | "slow";
+export type HealthCode = HealthFailure | "prompt-rewrite" | "cache-miss" | "frequent-pruning" | "estimate-off" | "uncounted-text" | "lost-edit" | "repeated-cuts" | "missing-archive" | "slow";
 export interface HealthFinding {
     code: HealthCode;
     sessionId: string;
@@ -48,6 +48,11 @@ export declare class HealthMonitor {
         actual: number;
         ratio: number;
         samples: number;
+    }): void;
+    /** Compare the size the plugin counted with the messages it handed to the host. */
+    delivered(sessionId: string, sample: {
+        counted: number;
+        sent: number;
     }): void;
     /** The hard cap removed messages without a model-written summary. */
     cut(sessionId: string): void;

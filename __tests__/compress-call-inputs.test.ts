@@ -7,6 +7,7 @@ import {
 } from "../core/compress/callInputs.js";
 import { applyNeutral, toNeutral } from "../adapters/opencode/map.js";
 import type { HostMessageEntry } from "../adapters/opencode/host-types.js";
+import { contextFromHost, contextToHost, type V2Message } from "../adapters/opencode-v2/map.js";
 
 const longSummary = "Detailed summary text. ".repeat(200);
 
@@ -172,5 +173,20 @@ describe("reasoning of committed compress turns", () => {
     expect(applyNeutral(original, neutral)[0].parts.map(p => p.type)).toEqual(["tool"]);
     const kept = toNeutral(original);
     expect(applyNeutral(original, kept)[0].parts.map(p => p.type)).toEqual(["reasoning", "tool"]);
+  });
+
+  it("sends the pointers to the provider, not only to the token count", () => {
+    const history = [
+      { id: "msg_u0", role: "user", content: [{ type: "text", text: "go on" }] },
+      { id: "msg_a1", role: "assistant", content: [{ type: "tool-call", id: "c1", name: "compress", input: call({}).input }] },
+      { role: "tool", content: [{ type: "tool-result", id: "c1", name: "compress", result: { type: "text", value: call({}).output } }] },
+      { id: "msg_u1", role: "user", content: [{ type: "text", text: "next" }] },
+    ] as never as V2Message[];
+    const plan = contextToHost(history, { sessionID: "s" });
+    const sent = contextFromHost(applyNeutral(plan.entries, applyDecisions(toNeutral(plan.entries), stateWithBlock())), plan);
+    expect(sent.map(message => message.role)).toEqual(["user", "assistant", "tool", "user"]);
+    expect(JSON.stringify(sent)).not.toContain("Detailed summary text");
+    expect((sent[1].content as never as Array<{ input: unknown }>)[0].input).toEqual(elideCommittedCompressInput(call({})).input);
+    expect(JSON.stringify(history)).toContain("Detailed summary text");
   });
 });
