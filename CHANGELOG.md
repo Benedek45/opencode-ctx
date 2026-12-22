@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.5
+
+- Keep the status note on earlier user messages. It used to move to each new message,
+  which changed text that was already cached and resent the whole conversation on
+  most new messages. Old notes go when the prompt is rewritten anyway: after a
+  compression, an expired cache or a model switch.
+- Remove the reasoning of finished compress turns only at those same moments, not on
+  the next user message.
+- Stop treating the cache as cold on the request after a miss. The miss refilled it, so
+  cleanup at that point caused a second full resend.
+- The health monitor also checks prompts across user messages, not just in tool loops.
+
 ## 1.0.4
 
 - Count provider requests for tool retention, tier age, cache reuse, hard-cap

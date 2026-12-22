@@ -11,7 +11,7 @@ export interface HealthFinding {
 }
 export interface SentPrompt {
     model: string;
-    /** Latest user message. Only requests of the same tool loop are compared. */
+    /** Latest user message. */
     turn: string | undefined;
     /** Digest of the system prompt and tool definitions, which the host controls. */
     head: string;
@@ -32,7 +32,7 @@ export declare class HealthMonitor {
     constructor(onFinding?: (finding: HealthFinding) => void, now?: () => number);
     /** Record the pruning and compression decisions behind the next prompt. */
     decisions(sessionId: string, stamp: string): void;
-    /** Compare a delivered prompt with the previous one of the same tool loop. */
+    /** Compare a delivered prompt with the previous one of the same chat. */
     sent(sessionId: string, prompt: SentPrompt): void;
     /** Check the provider's token report for the latest prompt. */
     usage(sessionId: string, tokens: {

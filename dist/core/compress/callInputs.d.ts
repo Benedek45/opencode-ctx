@@ -14,8 +14,10 @@ export declare function isCommittedCompressTurn(message: NeutralMessage): boolea
  * IDs of committed-compress turns whose reasoning is left out of the projection.
  * Only turns before the latest user message qualify: providers can require the
  * reasoning of the tool loop still in progress (Anthropic thinking blocks).
+ * `beforeUserId` holds the boundary at an earlier user message, so a new message
+ * does not change turns that are already in the provider cache.
  */
-export declare function elidedReasoningMessageIds(messages: readonly NeutralMessage[]): Set<string>;
+export declare function elidedReasoningMessageIds(messages: readonly NeutralMessage[], beforeUserId?: string): Set<string>;
 /** Call IDs of uncommitted compress calls followed by a committed one. */
 export declare function supersededCompressCallIds(messages: NeutralMessage[]): Set<string>;
 /**

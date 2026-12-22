@@ -233,6 +233,17 @@ export interface CoreState {
     lastRequestTime: number;
     lastCacheMiss: boolean;
     /**
+     * Last request whose cached prefix was lost anyway (expired cache or a new
+     * compression). Leftovers of earlier user turns are cleaned up only then.
+     */
+    prefixReset?: {
+        /** Latest real user message of that request. */
+        userMessageId?: string;
+        compressRuns: number;
+        /** Counts the resets, so observers can tell them from unexplained changes. */
+        count: number;
+    };
+    /**
      * Adaptive Cost-ROI `E_turns` estimate (core/budget/costRoi.ts): an EWMA of
      * the observed turn-gap between successive cache-busting events (dedup/
      * stale-error/near-dupe rewrites or observation-mask passes that cleared the
@@ -314,6 +325,11 @@ export interface CoreState {
             userMessageId: string;
             text: string;
         };
+        /** Statuses of earlier user messages, replayed until the prefix is rewritten anyway. */
+        earlierStatuses?: Array<{
+            userMessageId: string;
+            text: string;
+        }>;
     };
     latestSummaryBlockId?: string;
     fullRestructureTriggered: boolean;

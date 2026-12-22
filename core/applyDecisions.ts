@@ -107,7 +107,7 @@ export function applyDecisions(
 
   const result: NeutralMessage[] = [];
   const supersededCompressCalls = supersededCompressCallIds(messages);
-  const elidedReasoning = elidedReasoningMessageIds(messages);
+  const elidedReasoning = elidedReasoningMessageIds(messages, state.prefixReset?.userMessageId);
 
   for (let msg of messages) {
     const existingSummaryPart = msg.parts.find(part => part.type === "summary-block");

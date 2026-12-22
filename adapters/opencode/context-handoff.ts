@@ -178,8 +178,9 @@ function addStructuredResourcePaths(entries: Iterable<HostMessageEntry>, paths: 
 
 function cleanText(text: string, state: CoreState): string {
   let result = stripHallucinatedTags(text);
-  const suffix = state.contextTokenMetrics.anchoredStatus?.text;
-  if (typeof suffix === "string" && suffix && result.endsWith(suffix)) result = result.slice(0, -suffix.length).replace(/\n\n$/, "");
+  const { anchoredStatus, earlierStatuses = [] } = state.contextTokenMetrics;
+  const suffix = [anchoredStatus, ...earlierStatuses].find(status => status?.text && result.endsWith(status.text))?.text;
+  if (suffix) result = result.slice(0, -suffix.length).replace(/\n\n$/, "");
   return result;
 }
 

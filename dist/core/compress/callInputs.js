@@ -48,8 +48,10 @@ export function isCommittedCompressTurn(message) {
  * IDs of committed-compress turns whose reasoning is left out of the projection.
  * Only turns before the latest user message qualify: providers can require the
  * reasoning of the tool loop still in progress (Anthropic thinking blocks).
+ * `beforeUserId` holds the boundary at an earlier user message, so a new message
+ * does not change turns that are already in the provider cache.
  */
-export function elidedReasoningMessageIds(messages) {
+export function elidedReasoningMessageIds(messages, beforeUserId) {
     let lastUser = -1;
     for (let i = messages.length - 1; i >= 0; i--) {
         const message = messages[i];
@@ -58,6 +60,9 @@ export function elidedReasoningMessageIds(messages) {
             break;
         }
     }
+    const held = beforeUserId === undefined ? -1 : messages.findIndex(message => message.id === beforeUserId);
+    if (held !== -1)
+        lastUser = Math.min(lastUser, held);
     const result = new Set();
     for (let i = 0; i < lastUser; i++) {
         if (isCommittedCompressTurn(messages[i]))

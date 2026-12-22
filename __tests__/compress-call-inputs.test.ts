@@ -132,6 +132,13 @@ describe("reasoning of committed compress turns", () => {
     expect(isCommittedCompressTurn(assistant("x", 0, call({})))).toBe(false);
   });
 
+  it("holds the boundary at an earlier user message until the prefix is rewritten", () => {
+    const later = [...history(), user("u3", 8), assistant("a6", 9, reasoning)];
+    expect([...elidedReasoningMessageIds(later, "u2")]).toEqual(["a1"]);
+    expect([...elidedReasoningMessageIds(later, "u3")]).toEqual(["a1", "a5"]);
+    expect([...elidedReasoningMessageIds(later, "gone")]).toEqual(["a1", "a5"]);
+  });
+
   // A committed call always has its block in the registry; without one applyDecisions takes its fast path.
   function stateWithBlock() {
     const state = createInitialState("s");

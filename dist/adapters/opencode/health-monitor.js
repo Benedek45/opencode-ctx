@@ -40,7 +40,7 @@ export function decisionStamp(state) {
     return [
         state.lastCacheBustTurn, state.projectionEditRevision, state.maskDecisions.size, state.dedupDecisions.size,
         state.nearDupeDecisions.size, state.staleErrorDecisions.size, state.hardCapDroppedIds.size,
-        state.messageIndex.size, state.temporaryRetrievals.size, ...blocks,
+        state.messageIndex.size, state.temporaryRetrievals.size, state.prefixReset?.count ?? 0, ...blocks,
     ].join("|");
 }
 export class HealthMonitor {
@@ -61,14 +61,17 @@ export class HealthMonitor {
     decisions(sessionId, stamp) {
         this.session(sessionId).stamp = stamp;
     }
-    /** Compare a delivered prompt with the previous one of the same tool loop. */
+    /** Compare a delivered prompt with the previous one of the same chat. */
     sent(sessionId, prompt) {
         this.requests++;
         const session = this.session(sessionId);
         const previous = session.sent;
         const current = { ...prompt, at: this.now(), stamp: session.stamp };
         session.sent = current;
-        if (!previous || !prompt.turn || previous.turn !== prompt.turn || previous.model !== prompt.model)
+        if (!previous || !prompt.turn || previous.model !== prompt.model)
+            return;
+        // A shorter prompt with another latest user message is an undone or edited turn.
+        if (previous.turn !== prompt.turn && prompt.messages.length < previous.messages.length)
             return;
         const changedAt = previous.messages.findIndex((digest, index) => prompt.messages[index] !== digest);
         if (previous.head !== prompt.head)
@@ -82,7 +85,7 @@ export class HealthMonitor {
         remember(session.rewrites, current.change === "unexplained", 20);
         const rewrites = countTrue(session.rewrites);
         if (current.change === "unexplained" && rewrites >= 3) {
-            this.raise(sessionId, "prompt-rewrite", "The plugin keeps changing messages it has already sent.", `${rewrites} of the last ${session.rewrites.length} tool steps, most recently at message ${changedAt + 1} of ${previous.messages.length}. ` +
+            this.raise(sessionId, "prompt-rewrite", "The plugin keeps changing messages it has already sent.", `${rewrites} of the last ${session.rewrites.length} requests, most recently at message ${changedAt + 1} of ${previous.messages.length}. ` +
                 "No compression or pruning explains it, and it wastes the provider cache. This is probably a plugin bug.");
         }
     }
@@ -110,13 +113,13 @@ export class HealthMonitor {
         if (change === "planned") {
             const planned = session.cache.filter(result => result === "planned").length;
             if (planned >= 6) {
-                this.raise(sessionId, "frequent-pruning", "The plugin prunes so often that the provider cache is rarely reused.", `${planned} of the last ${checked} checked tool steps. Pruning should happen in larger, rarer steps.`);
+                this.raise(sessionId, "frequent-pruning", "The plugin prunes so often that the provider cache is rarely reused.", `${planned} of the last ${checked} checked requests. Pruning should happen in larger, rarer steps.`);
             }
             return;
         }
         const missed = session.cache.filter(result => result === "none" || result === "host").length;
         if (missed >= 3) {
-            this.raise(sessionId, "cache-miss", "The provider cache was not reused.", `${missed} of the last ${checked} checked tool steps; the latest read ${thousands(read)} of ${thousands(previousTotal)} tokens. ` + (change === "host"
+            this.raise(sessionId, "cache-miss", "The provider cache was not reused.", `${missed} of the last ${checked} checked requests; the latest read ${thousands(read)} of ${thousands(previousTotal)} tokens. ` + (change === "host"
                 ? "OpenCode changed the system prompt or tools in between."
                 : "The plugin sent the earlier messages unchanged, so the provider, OpenCode or another plugin is the likelier cause."));
         }
@@ -200,7 +203,7 @@ export class HealthMonitor {
             `ctx health: ${findings.length === 0 ? "no problems noticed" : `${findings.length} possible problem${findings.length === 1 ? "" : "s"}`}` +
                 ` in ${this.requests} requests since ${localTime(this.startedAt)}.`,
             ...(cache.length > 0
-                ? [`This chat reused the provider cache on ${cache.filter(result => result === "hit").length} of its last ${cache.length} checked tool steps.`] : []),
+                ? [`This chat reused the provider cache on ${cache.filter(result => result === "hit").length} of its last ${cache.length} checked requests.`] : []),
             ...findings.slice(0, 10).flatMap((finding, index) => [
                 "", `${index + 1}. ${finding.title}`, `   ${finding.detail}`,
                 `   ${here(finding) ? "This chat" : `Chat ${finding.sessionId}`}, noticed ${finding.count}x, last at ${localTime(finding.lastAt)}.`,

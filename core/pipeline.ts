@@ -35,7 +35,7 @@ import { selectCompressRange } from "./compress/execute.js";
 import { applyManualOverrides } from "./manualOverrides.js";
 import { hasPendingProjectionRewrite, recordProjectionEdit } from "./projectionEdits.js";
 import { applyTierDemotions, expireTemporaryRetrievals, planTierDemotions } from "./contextTiers.js";
-import { cachePruneAllowed } from "./budget/costRoi.js";
+import { cachePruneAllowed, isColdCache } from "./budget/costRoi.js";
 import { planCompressionCandidates } from "./compress/eligibility.js";
 import { upgradeNearDupeDecisions } from "./strategies/nearDupe.js";
 import { emergencyRequests, emergencyBlockStats, emergencyDigestReserve } from "./compress/emergency.js";
@@ -101,14 +101,35 @@ export function runPipeline(
   const matchedIds = state.contextTokenMetrics.modelKey
     ? new Set(state.contextTokenMetrics.consumedCalibrationAssistantIds ?? [])
     : undefined;
-  const latestWithTokens = [...tagged].reverse().find(m =>
+  const withTokens = tagged.filter(m =>
     m.role === "assistant" && !m.isSummary && !m.isManualReplacement && !m.isIgnored
     && (matchedIds === undefined || matchedIds.has(m.id))
     && m.tokens !== undefined
     && m.tokens.input + m.tokens.cacheRead + m.tokens.cacheWrite > 0
   );
+  const latestWithTokens = withTokens[withTokens.length - 1];
   if (latestWithTokens?.tokens) {
-    state.lastCacheMiss = latestWithTokens.tokens.cacheRead === 0;
+    // A miss writes the prompt back to the cache, so the next request finds it
+    // warm. Only a provider that neither reads nor writes has nothing to protect;
+    // some never report writes, so a single miss after a hit is not enough.
+    const before = withTokens[withTokens.length - 2]?.tokens;
+    state.lastCacheMiss = latestWithTokens.tokens.cacheRead === 0
+      && latestWithTokens.tokens.cacheWrite === 0
+      && (before?.cacheRead ?? 0) === 0;
+  }
+
+  // The prefix is lost on this request anyway, so leftovers of earlier user turns
+  // (old statuses, reasoning of compress turns) can go without an extra cache miss.
+  const compressRuns = state.stats.totalCompressRuns;
+  const resetsBefore = state.prefixReset?.count;
+  if (isColdCache(state.lastRequestTime, nowMs, config.cacheModel, state.lastCacheMiss)
+    || state.prefixReset?.compressRuns !== compressRuns) {
+    state.prefixReset = {
+      userMessageId: [...tagged].reverse().find(isRealUser)?.id,
+      compressRuns,
+      count: (state.prefixReset?.count ?? 0) + 1,
+    };
+    delete state.contextTokenMetrics.earlierStatuses;
   }
 
   // The adapter associates provider usage with the exact prior outbound request
@@ -339,7 +360,8 @@ export function runPipeline(
     buildContextStatusText(reserveMetrics, modelCompression),
     buildNudgeText("safety-cap", preEmergencyTokens, budget.effectiveBudget, state.nudgeEscalation.ignoredStreak + 1),
   ].filter(Boolean).join("\n\n");
-  const anchorText = state.contextTokenMetrics.anchoredStatus?.text ?? "";
+  const anchorText = [state.contextTokenMetrics.anchoredStatus, ...state.contextTokenMetrics.earlierStatuses ?? []]
+    .map(status => status?.text ?? "").join("\n\n");
   const contextSuffixReserve = input.injectContextStatus
     ? tokenizer.countTokens(reserveText) + tokenizer.countTokens(anchorText) + 128 : 0;
   // Finalize adds one visible ref tag to each eligible message after this cap.
@@ -381,7 +403,9 @@ export function runPipeline(
   // messages survive host re-feed. The status calculation below uses finalized
   // messages so its self-reported count includes all visible ref tags.
   runStateGc(afterHardCap, state);
-  const finalizedBase = runFinalize(afterHardCap);
+  const finalizedBase = input.injectContextStatus === true
+    ? withEarlierStatuses(runFinalize(afterHardCap), state, resetsBefore !== state.prefixReset?.count, config, tokenizer)
+    : runFinalize(afterHardCap);
   const compressionCandidates = planCompressionCandidates(finalizedBase, state, config, tokenizer);
   const basePostCascadeTokens = estimateContextTokens(finalizedBase, tokenizer) + (config.systemPromptTokens || 0);
   let predictedTokens = basePostCascadeTokens;
@@ -641,4 +665,34 @@ function measureProjectionEditImpact(
     if (rewrittenIds.has(message.id)) rewrittenTokens += estimateMessageTokens(message, tokenizer);
   }
   return { editedMessages, rewrittenTokens };
+}
+
+/**
+ * Keep the status each earlier user message was delivered with. Removing it when
+ * the next user message arrives would change text that is already cached and
+ * resend everything after it.
+ */
+function withEarlierStatuses(
+  messages: NeutralMessage[],
+  state: CoreState,
+  prefixLost: boolean,
+  config: CoreConfig,
+  tokenizer: Tokenizer,
+): NeutralMessage[] {
+  const metrics = state.contextTokenMetrics;
+  const latestUser = [...messages].reverse().find(isRealUser);
+  const anchor = metrics.anchoredStatus;
+  if (anchor && latestUser && anchor.userMessageId !== latestUser.id) {
+    if (!prefixLost) metrics.earlierStatuses = [...metrics.earlierStatuses ?? [], anchor];
+    delete metrics.anchoredStatus;
+  }
+  const visible = new Set(messages.filter(message => !message.isIgnored).map(message => message.id));
+  const kept = (metrics.earlierStatuses ?? [])
+    .filter(status => visible.has(status.userMessageId) && status.userMessageId !== latestUser?.id);
+  delete metrics.earlierStatuses;
+  if (kept.length === 0) return messages;
+  const result = kept.reduce((list, status) => appendNudgeToLastUser(list, status.text, status.userMessageId), messages);
+  if (estimateContextTokens(result, tokenizer) + (config.systemPromptTokens || 0) > config.modelContextLimit) return messages;
+  metrics.earlierStatuses = kept;
+  return result;
 }

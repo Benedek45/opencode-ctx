@@ -188,6 +188,22 @@ describe("opencode v2 plugin binding", () => {
     });
   }
 
+  it("keeps every message already sent byte-identical when the user writes new messages", async () => {
+    const fake = await loadPlugin();
+    const history: V2Message[] = [];
+    let sent: string[] = [];
+    for (let n = 1; n <= 5; n++) {
+      const [user, ...rest] = turn(n, true);
+      for (const added of [[user], rest]) {
+        history.push(...added);
+        const out = (await runContext(fake, "ses_turns", history)).map(message => JSON.stringify([message.role, message.content]));
+        expect(out.slice(0, sent.length)).toEqual(sent);
+        sent = out;
+      }
+    }
+    expect(sent.filter(message => message.includes("Context status"))).toHaveLength(5);
+  });
+
   it("masks and offloads expired results inside a single user turn; the latest result stays intact", async () => {
     const fake = await loadPlugin({ tokenizer: "char", minRepruneInterval: 0, clearAtLeast: 0,
       costRoi: { enabled: false }, nudges: { maskTriggerThreshold: 0 } });

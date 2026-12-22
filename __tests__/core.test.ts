@@ -1459,6 +1459,28 @@ describe("token calibration and model-visible request metrics", () => {
     expect(userText.type === "text" ? userText.text : "").toContain("First request status.");
   });
 
+  it("drops the statuses of earlier user messages only when the cached prefix is lost anyway", () => {
+    const users = ["one", "two", "three", "four", "five"].map(text => makeUserMessage(text));
+    const state = createInitialState("earlier-statuses");
+    const config = makeConfig({ cacheModel: { type: "explicit-paid", R: 10, effectiveTtlSeconds: 300 } });
+    const carriers = (count: number, nowMs: number) => {
+      const result = runPipeline({
+        messages: users.slice(0, count), state, config, nowMs, injectContextStatus: true,
+        request: { id: users[count - 1].id, userMessageId: users[count - 1].id },
+      }, { tokenizer: new CharTokenizer(), workspaceDir: "/ws" });
+      return result.messages.flatMap((message, index) =>
+        message.parts.some(part => part.type === "text" && part.text.includes("Context status")) ? [index] : []);
+    };
+    expect(carriers(1, 1_000)).toEqual([0]);
+    expect(carriers(2, 61_000)).toEqual([0, 1]);
+    expect(carriers(3, 121_000)).toEqual([0, 1, 2]);
+    // Expired cache.
+    expect(carriers(4, 1_000_000)).toEqual([3]);
+    // A new compression.
+    state.stats.totalCompressRuns++;
+    expect(carriers(5, 1_010_000)).toEqual([4]);
+  });
+
   it("omits status injection when protected content cannot fit the provider cap", () => {
     resetCounters();
     const state = createInitialState("status-impossible-cap");

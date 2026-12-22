@@ -51,8 +51,14 @@ describe("provider cache signal", () => {
     const first = run([warm, zero, fakeUser], state, config);
     expect(first.state.lastCacheMiss).toBe(false);
     expect(run([warm, zero, fakeUser], state, config).state.lastCacheMiss).toBe(false);
-    const cold = { ...tool("a3", "done"), tokens: usage(0, 0, 150) };
-    expect(run([warm, zero, fakeUser, cold], state, config).state.lastCacheMiss).toBe(true);
+    // A miss refills the cache, so the request after it finds the prefix warm.
+    const refilled = { ...tool("a3", "done"), tokens: usage(0, 0, 150) };
+    expect(run([warm, zero, fakeUser, refilled], state, config).state.lastCacheMiss).toBe(false);
+    // The same for a provider that reports a miss but never a cache write.
+    const missed = { ...tool("a4", "done"), tokens: usage(150, 0) };
+    expect(run([warm, zero, fakeUser, missed], state, config).state.lastCacheMiss).toBe(false);
+    const missedAgain = { ...tool("a5", "done"), tokens: usage(160, 0) };
+    expect(run([warm, missed, missedAgain], state, config).state.lastCacheMiss).toBe(true);
     expect(run([zero, fakeUser], state, config).state.lastCacheMiss).toBe(true);
   });
 

@@ -33,7 +33,10 @@ describe("HealthMonitor", () => {
     monitor.decisions(ID, "one block");
     step(["summary", "m7", "m8"], { read: 5_000 });
     step(["summary", "m7", "m8", "m9"]);
-    for (let i = 0; i < 4; i++) step(["summary", "m7", `status ${i}`], { read: 0, turn: `next ${i}` });
+    const chat = ["summary", "m7", "m8", "m9"];
+    for (let i = 0; i < 4; i++) step([...chat, ...history(i + 1, "question")], { turn: `next ${i}` });
+    // Undone messages: the prompt gets shorter and another user message is the latest.
+    for (let i = 3; i >= 0; i--) step([...chat.slice(0, i + 1), `edited ${i}`], { read: 0, turn: `undo ${i}` });
     for (let i = 0; i < 4; i++) step(history(i + 1, "late"), { read: 0, turn: "u9", gapMs: 6 * 60_000 });
     expect(codes()).toEqual([]);
     expect(monitor.report(ID)).toContain("no problems noticed");
@@ -57,6 +60,13 @@ describe("HealthMonitor", () => {
     clock.now += 7 * 60 * 60_000;
     moving(5, 14);
     expect(codes()).toEqual(["prompt-rewrite", "prompt-rewrite"]);
+  });
+
+  it("reports messages that change whenever the user writes a new one", () => {
+    const { step, codes } = setup();
+    // A status note that only the newest user message carries.
+    for (let i = 1; i <= 5; i++) step([...history(i), `m${i}+note`], { read: 1_000, turn: `u${i}` });
+    expect(codes()).toEqual(["prompt-rewrite"]);
   });
 
   it("does not blame the plugin for cache misses on an unchanged prompt", () => {

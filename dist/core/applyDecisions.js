@@ -90,7 +90,7 @@ export function applyDecisions(messages, state, options = {}) {
     const insertedBlocks = new Set();
     const result = [];
     const supersededCompressCalls = supersededCompressCallIds(messages);
-    const elidedReasoning = elidedReasoningMessageIds(messages);
+    const elidedReasoning = elidedReasoningMessageIds(messages, state.prefixReset?.userMessageId);
     for (let msg of messages) {
         const existingSummaryPart = msg.parts.find(part => part.type === "summary-block");
         if (existingSummaryPart?.type === "summary-block") {
