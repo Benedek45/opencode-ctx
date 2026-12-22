@@ -108,7 +108,7 @@ opencode plugin add github:Benedek45/opencode-ctx
 To pin a release, add the tag:
 
 ```sh
-opencode plugin add github:Benedek45/opencode-ctx#v1.0.6
+opencode plugin add github:Benedek45/opencode-ctx#v1.0.7
 ```
 
 The compiled plugin is committed in `dist/`, so no build step runs during install.
@@ -500,7 +500,7 @@ A complete example with most options:
 | `cachePrune.afterTtl` | boolean | true | Run dedup/stale-error after the session has been idle past `ttlSeconds` |
 | `cachePrune.ttlSeconds` | number | 360 | Idle TTL for dedup/stale-error pruning (6 minutes) |
 | `nearDupe.enabled` | boolean | true | Run SimHash near-duplicate dedup (stateless tools only) alongside exact-match dedup |
-| `hardCap` | number \| `"X%"` | `"92%"` | Mechanical cap. Whole-message recovery protects the latest real user and at least the last four requests (`max(recencyGuardTurns, 4)`); removed spans become restorable emergency blocks. |
+| `hardCap` | number \| `"X%"` | `"92%"` | Mechanical cap. When it is exceeded, context is cut to 85% of the cap, so the next tool results do not trigger another cut. Whole-message recovery protects the latest real user and at least the last four requests (`max(recencyGuardTurns, 4)`); removed spans become restorable emergency blocks. |
 | `summarization.appendOnly` | boolean | true | Keep earlier summaries byte-stable unless consolidation is requested |
 | `summarization.preserveUserMessages` | boolean | false | Preserve selected user messages verbatim in summaries |
 | `summarization.preserveProtectTags` | boolean | true | Preserve `<protect>...</protect>` text verbatim |
@@ -745,6 +745,9 @@ records (compression sources and summaries, handoff seeds) live under
   the model sees a mechanical digest (the users' text, tools and files touched)
   that says no model summary exists. If the archive cannot be written, a visible
   gap notice is shown and the next request retries.
+  When the cap fires, older digests move to the cold catalog before more of the
+  conversation is cut. The newest stay in full, up to 2% of the model window, and so
+  do digests you or the model promoted; neighbouring blocks share one catalog line.
 - A successful `compress` call is sent to the model with its summary text replaced
   by a pointer to the block, so each summary appears once. Rejected calls lose
   their text once a later call succeeds. Finished compress calls can themselves be
