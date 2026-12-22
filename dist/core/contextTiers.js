@@ -1,5 +1,6 @@
 // PolyForm Noncommercial License 1.0.0 — see LICENSE
 // Pure hot/warm/cold compressed-context lifecycle and retrieval planning.
+import { CalibratedTokenizer } from "../services/tokenizer.js";
 import { resolveThreshold } from "./tokens.js";
 function numericBlockId(blockId) {
     const match = /^b(\d+)$/.exec(blockId);
@@ -21,7 +22,7 @@ export function selectActiveRootBlocks(state) {
 /** Plan archive-ready warm-root demotions required by age or the strict warm cap. */
 export function planTierDemotions(state, config, tokenizer, modelContextLimit, currentTurn, allowAgeDemotion = true) {
     const roots = selectActiveRootBlocks(state);
-    const warm = roots.filter(block => (block.projectionTier ?? "warm") === "warm");
+    const warm = roots.filter(block => !block.imageDescriptions && (block.projectionTier ?? "warm") === "warm");
     const eligible = new Set(warm.filter(block => block.durableSourceRef && block.durableSummaryRef).map(block => block.blockId));
     const demoted = new Set();
     for (const block of warm) {
@@ -93,6 +94,8 @@ export function planDirectedTierSelection(state, selection, config, tokenizer, m
         const block = rootsById.get(blockId);
         if (!block)
             return { ok: false, reason: `${blockId} is not an active root after compression` };
+        if (block.imageDescriptions)
+            return { ok: false, reason: `${blockId} describes images in place and cannot be demoted independently of its message` };
         if ((block.projectionTier ?? "warm") !== "warm")
             return { ok: false, reason: `${blockId} is not warm` };
         if (!block.durableSourceRef || !block.durableSummaryRef)
@@ -104,12 +107,13 @@ export function planDirectedTierSelection(state, selection, config, tokenizer, m
         return { ok: true, plan: { promoteBlockIds: [...promote], demoteBlockIds: [...explicitDemote] } };
     }
     const cap = Math.max(0, resolveThreshold(config.warmMaxTokens, modelContextLimit));
-    let warmTokens = roots.reduce((sum, block) => {
+    const tierable = roots.filter(block => !block.imageDescriptions);
+    let warmTokens = tierable.reduce((sum, block) => {
         const willBeWarm = promoted.has(block.blockId)
             || (!demoted.has(block.blockId) && (block.projectionTier ?? "warm") === "warm");
         return sum + (willBeWarm ? tokenizer.countTokens(block.summaryText ?? "") : 0);
     }, 0);
-    for (const block of roots) {
+    for (const block of tierable) {
         if (warmTokens <= cap)
             break;
         const isWarm = promoted.has(block.blockId)
@@ -161,20 +165,25 @@ function catalogEntry(block) {
     const sourceCount = (block.effectiveMessageIds ?? block.sourceMessageIds ?? []).length;
     return `${block.blockId} | ${block.topic ?? "legacy"} | turn ${block.createdAtTurn ?? 0} | ${sourceCount} sources`;
 }
-/** Build a stable newest-first catalog, adding only whole entries that fit. */
+/**
+ * Build a stable newest-first catalog, adding only whole entries that fit.
+ * The cap uses the uncalibrated count: the catalog sits at the start of the
+ * prompt, so a drifting calibration ratio must not change which entries fit.
+ */
 export function buildColdCatalog(blocks, config, tokenizer, modelContextLimit) {
     const cold = blocks
         .filter(block => isActiveRoot(block) && (block.projectionTier ?? "warm") === "cold")
         .sort(compareBlocks)
         .reverse();
     const cap = Math.max(0, resolveThreshold(config.catalogMaxTokens, modelContextLimit));
+    const counter = tokenizer instanceof CalibratedTokenizer ? tokenizer.base : tokenizer;
     const prefix = "Cold context catalog:";
     const selected = [];
     const selectedBlockIds = [];
     for (const block of cold) {
         const candidate = [...selected, catalogEntry(block)];
         const text = `${prefix}\n${candidate.join("\n")}`;
-        if (tokenizer.countTokens(text) <= cap) {
+        if (counter.countTokens(text) <= cap) {
             selected.push(candidate.at(-1));
             selectedBlockIds.push(block.blockId);
         }
@@ -183,7 +192,7 @@ export function buildColdCatalog(blocks, config, tokenizer, modelContextLimit) {
     let text = selected.length ? `${prefix}\n${selected.join("\n")}` : "";
     if (overflow > 0) {
         const withOverflow = `${text || prefix}\n+${overflow} more cold blocks`;
-        if (tokenizer.countTokens(withOverflow) <= cap)
+        if (counter.countTokens(withOverflow) <= cap)
             text = withOverflow;
     }
     return { text, blockIds: selectedBlockIds, overflow };
@@ -219,7 +228,7 @@ export function activateTemporaryRetrieval(state, retrieval) {
         state.temporaryRetrievals = new Map();
     state.temporaryRetrievals.set(retrieval.blockId, retrieval);
 }
-/** A TTL of N covers exactly N turns: [activatedAtTurn, expiresAtTurn). */
+/** A TTL of N covers exactly N requests: [activatedAtTurn, expiresAtTurn). */
 export function expireTemporaryRetrievals(state, currentTurn) {
     if (!(state.temporaryRetrievals instanceof Map))
         state.temporaryRetrievals = new Map();

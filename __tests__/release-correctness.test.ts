@@ -23,7 +23,7 @@ function cascade(a: unknown, b: unknown, first: string, second: string) {
   config.nudges.maskTriggerThreshold = 1e9;
   const messages = [makeToolMessage("read", a as Record<string, unknown>, first, 1), makeToolMessage("read", b as Record<string, unknown>, second, 2)];
   const state = createInitialState("release");
-  return { messages, state, config, result: runCascade(messages, 20, config, state, new CharTokenizer(), "/workspace") };
+  return { messages, state, config, result: runCascade(messages, 22, config, state, new CharTokenizer(), "/workspace") };
 }
 
 describe("v1.0.1 resource and syntax safety", () => {

@@ -31,7 +31,7 @@ export interface ToolPart {
     output?: string;
     /** Absolute path to offloaded output on disk (set by observationMask). */
     sourcePath?: string;
-    /** The conversation turn number when this tool call was made. */
+    /** The provider request coordinate when this tool result was produced. */
     turn?: number;
 }
 export interface SummaryBlockPart {
@@ -40,7 +40,15 @@ export interface SummaryBlockPart {
     blockId: string;
     text: string;
 }
-export type NeutralPart = TextPart | ReasoningPart | StepStartPart | ToolPart | SummaryBlockPart;
+export interface ImagePart {
+    type: "image";
+    /** One-based ordinal within the original message, including already described images. */
+    index: number;
+    /** Adapter projection key, never interpreted by the core. */
+    partId: string;
+    description?: string;
+}
+export type NeutralPart = TextPart | ReasoningPart | StepStartPart | ToolPart | SummaryBlockPart | ImagePart;
 /**
  * A single message in the neutral conversation model.
  * The `id` is the stable raw ID (e.g. "m0001"); `ref` is the short ref
@@ -54,12 +62,19 @@ export interface NeutralMessage {
     role: MessageRole;
     sessionId: string;
     createdAt: number;
+    /** Provider request coordinate, when known from raw history. */
+    turn?: number;
     /** True if this message is a compression summary block. */
     isSummary?: boolean;
     /** True if this message has been logically removed from the context window. */
     isIgnored?: boolean;
     /** True for a dashboard-authored replacement that has no raw host message. */
     isManualReplacement?: boolean;
+    /** Tail placeholder for a response the provider has not generated yet. */
+    isInFlight?: boolean;
+    imageBlockId?: string;
+    /** Ref header for image-only messages with no existing text part. */
+    imageRefTag?: string;
     parts: NeutralPart[];
     tokens?: TokenUsage;
 }

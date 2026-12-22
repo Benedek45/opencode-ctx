@@ -22,7 +22,7 @@ export interface CacheModel {
 export interface ToolClassConfig {
   /** Whether the tool's output can be re-fetched (stateless) or not (stateful). */
   stateless: boolean;
-  /** Number of recent turns to keep the full output before masking. */
+  /** Number of provider requests to keep the full output before masking. */
   retentionTurns: number;
 }
 
@@ -131,11 +131,11 @@ export interface CoreConfig {
   sessionId: string;
   /** Active profile. Default: "documents". */
   profile: ProfileName;
-  /** Recency guard: tool calls within this many turns are exempt. Default: 10. */
+  /** Unclassified tools remain protected for this many requests. Default: 20. */
   recencyGuardTurns: number;
   /** Model-driven compression only: real assistant requests strictly after a message. */
   compressionRecencyRequests: number;
-  /** Minimum turns between masking passes. Default: 3. */
+  /** Minimum requests between normal masking passes. Default: 10. */
   minRepruneInterval: number;
   /** Minimum recoverable tokens to bother with a masking pass. Default: 2000. */
   clearAtLeast: number;

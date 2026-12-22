@@ -13,7 +13,7 @@ export function resolveCompressionTarget(config) {
     const ceiling = Math.max(0, Math.min(safety, hard, config.modelContextLimit));
     return Math.max(0, Math.min(lower, Math.floor(ceiling * 0.75)));
 }
-/** Compact trusted accounting appended to the latest user message each request. */
+/** Compact accounting appended to the latest user message and kept byte-stable through its tool loop. */
 export function buildContextStatusText(metrics, canCompress, eligibility) {
     const delta = metrics.addedTokens === undefined
         ? "change unavailable after model switch/start"
@@ -65,7 +65,7 @@ export function getNudgeLevel(totalTokens, config) {
     return "none";
 }
 /**
- * Consecutive urgent (upper/safety-cap) turns without an intervening compress
+ * Consecutive delivered urgent (upper/safety-cap) nudges without an intervening compress
  * run before the wording escalates and the pipeline forces an extra mechanical
  * masking pass (see shouldForceMechanicalEscalation / core/pipeline.ts).
  */
@@ -74,7 +74,7 @@ export const ESCALATION_STREAK_THRESHOLD = 3;
  * Build the nudge text to inject. Returns undefined when no nudge is warranted.
  *
  * `ignoredStreak` (from state.nudgeEscalation, see updateNudgeEscalation) is the
- * number of consecutive turns the model has been shown an "upper" or
+ * number of consecutive requests the model has been shown an "upper" or
  * "safety-cap" nudge without calling compress. Past ESCALATION_STREAK_THRESHOLD
  * the wording names the repeat count explicitly — plain repetition of identical
  * text is easy for a model to pattern-match past; naming the streak is a
@@ -97,7 +97,7 @@ export function buildNudgeText(level, totalTokens, effectiveBudget, ignoredStrea
             return `[Context management: ${pct}% of context window used. Consider summarizing completed work with the compress tool if the conversation is getting long.]`;
         case "upper":
             return escalated
-                ? `[Context management: ${pct}% of context window used. This is the ${ignoredStreak}th consecutive turn asking — you have not called the compress tool. Call it now, before continuing with anything else.]`
+                ? `[Context management: ${pct}% of context window used. This is the ${ignoredStreak}th consecutive request asking — you have not called the compress tool. Call it now, before continuing with anything else.]`
                 : `[Context management: ${pct}% of context window used. Context is getting full. Use the compress tool to summarize completed sections before continuing.]`;
         case "safety-cap":
             return escalated
@@ -108,12 +108,12 @@ export function buildNudgeText(level, totalTokens, effectiveBudget, ignoredStrea
     }
 }
 /**
- * Update the nudge-escalation streak for this turn.
+ * Update the nudge-escalation streak for this request.
  *
  * Resets to 0 whenever the level drops below "upper" (the model is no longer
  * being asked urgently) or when `totalCompressRuns` has increased since the
  * last check (the model complied since we last looked). Otherwise increments —
- * this turn was ANOTHER urgent turn with no compliance in between.
+ * another urgent request was delivered with no compliance in between.
  *
  * Pure: returns a new NudgeEscalationState; does not mutate its input.
  */

@@ -151,6 +151,7 @@ describe("P1.3 cost-ROI gate gates observation masking", () => {
     const smallOld = makeToolMessage("read", { path: "/f" }, makeLargeOutput(1200), 1);
     const config = makeConfig({
       recencyGuardTurns: 0,
+      toolClasses: { ...buildDefaultConfig("test").toolClasses, read: { stateless: true, retentionTurns: 0 } },
       clearAtLeast: 0,
       minRepruneInterval: 0,
       profile: "code",
@@ -737,7 +738,7 @@ describe("hard cap mechanical floor", () => {
       );
     }
     const current = estimateContextTokens(msgs, tok);
-    const hardCap = Math.floor(current / 2);
+    const hardCap = Math.floor(current / 5);
     const config = makeConfig({ modelContextLimit: 1_000_000, hardCap, recencyGuardTurns: 2 });
     const lastId = msgs[msgs.length - 1].id;
     const res = runHardCap(msgs, 50, config, state, "/ws", tok, 0);

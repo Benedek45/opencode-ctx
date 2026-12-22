@@ -27,6 +27,8 @@ import { isAlwaysProtected, buildTightenedRecencyConfig } from "./guards.js";
 import { runObservationMask, type OffloadRequest } from "./observationMask.js";
 import { buildEmergencyDigest, withEmergencyGapNotices } from "../compress/emergency.js";
 import { recordProjectionEdit } from "../projectionEdits.js";
+import { compressionRequestAges } from "../compress/transaction.js";
+import { isRealAssistant, isRealUser } from "../requests.js";
 
 /** Result of the hard-cap pass. */
 export interface HardCapResult {
@@ -109,29 +111,20 @@ export function runHardCap(
   // ── Phase 2: oldest contiguous spans, with digest overhead reserved ──
   let droppedCount = 0;
   if (current > hardCapTokens) {
-    const keepRecentUserTurns = Math.max(config.recencyGuardTurns, 4);
-    let usersSeen = 0;
-    let cutoff = 0;
-    for (let i = working.length - 1; i >= 0; i--) {
-      if (working[i].role !== "user") continue;
-      usersSeen++;
-      if (usersSeen === keepRecentUserTurns) {
-        cutoff = i;
-        break;
-      }
-    }
-    // Fewer than N user turns means the entire conversation is recent.
-    if (usersSeen < keepRecentUserTurns) {
-      cutoff = usersSeen === 0 ? Math.max(0, working.length - keepRecentUserTurns) : 0;
-    }
+    const keepRecentRequests = Math.max(config.recencyGuardTurns, 4);
+    const latestUserId = [...sourceMessages].reverse().find(message => !message.isIgnored && isRealUser(message))?.id;
+    const positionalAges = working.some(message => isRealAssistant(message) && message.turn === undefined)
+      ? compressionRequestAges(sourceMessages) : undefined;
 
     const runs: number[][] = [];
     let run: number[] = [];
     const flush = () => { if (run.length) runs.push(run); run = []; };
     for (let i = 0; i < working.length; i++) {
-      if (i >= cutoff) break;
       const m = working[i];
-      if (m.isIgnored || m.isSummary || state.hardCapDroppedIds.has(m.id)
+      const requestTurn = m.turn ?? m.parts.find(part => part.type === "tool")?.turn;
+      if (m.isIgnored || m.isSummary || m.imageBlockId || state.hardCapDroppedIds.has(m.id)
+        || m.id === latestUserId
+        || (isRealAssistant(m) && (requestTurn === undefined ? positionalAges?.get(m.id) ?? 0 : currentTurn - requestTurn) < keepRecentRequests)
         || m.isManualReplacement || m.id.startsWith("__")
         || m.parts.some(p => p.type === "tool" && (isAlwaysProtected(p.tool) || p.status === "pending" || p.status === "running"))) {
         flush(); continue;

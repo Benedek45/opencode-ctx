@@ -99,9 +99,18 @@ const compressMessageArgsSchema = {
                 messageId: { type: "string", description: "Message or block ref (for example m0001 or b2)" },
                 topic: { type: "string", description: "Short label for this message" },
                 summary: { type: "string", description: "Complete technical summary replacing this message" },
+                images: {
+                    type: "array", minItems: 1,
+                    description: "Describe selected images in place instead of replacing the message. Count 1-based image parts in the message's order. Omit summary and rewriteBlockIds.",
+                    items: {
+                        type: "object",
+                        properties: { index: { type: "integer", minimum: 1 }, description: { type: "string", minLength: 1 } },
+                        required: ["index", "description"],
+                    },
+                },
                 rewriteBlockIds: rewriteBlockIdsSchema,
             },
-            required: ["messageId", "topic", "summary"],
+            required: ["messageId"],
         },
     },
     promoteBlockIds: compressArgsSchema.promoteBlockIds,
@@ -202,7 +211,7 @@ export function buildCompressTool(deps) {
 /** Per-message compression tool with the same transactional guarantees. */
 export function buildCompressMessageTool(deps) {
     return {
-        description: "Compress individual old messages or blocks in one validated, atomic batch. Compression recency requires at least compressionRecencyRequests real model requests strictly after each target (default 3; 0 disables); synthetic messages do not count. Use range compress for contiguous sections. You may also persistently promote COLD active roots to WARM or demote WARM roots to COLD; the WARM target is advisory unless configured strict.",
+        description: "Compress individual old messages or blocks in one validated, atomic batch. Use topic and summary for a whole message; or use images: [{index: 1, description: \"what the image shows\"}] with its messageId to replace only those image parts, preserving other content. Count image parts from 1. Select all images you want to describe in a given message in one item. The image descriptions are reversible with /ctx-decompress. Compression recency requires at least compressionRecencyRequests real model requests strictly after each target (default 3; 0 disables); synthetic messages do not count. Use range compress for contiguous sections. You may also persistently promote COLD active roots to WARM or demote WARM roots to COLD; the WARM target is advisory unless configured strict.",
         args: compressMessageArgsSchema,
         required: ["content"],
         async execute(args, context) {
@@ -257,7 +266,7 @@ export function buildCompressionStatusTool(deps) {
                     output: [buildCompressionGuidance(report),
                         `Visible eligible ~${report.eligibleTokens.toLocaleString()} tokens; protected ~${report.protectedTokens.toLocaleString()} tokens.`,
                         `Emergency blocks: ${emergencyBlockStats(state).count}; ~${emergencyBlockStats(state).sourceTokens} archived source tokens.`,
-                        ...(last ? [`Last unsuccessful compression attempt (user turn ${last.turn}): ${last.outcome}${last.codes.length ? ` [${last.codes.join(", ")}]` : ""}.`] : []),
+                        ...(last ? [`Last unsuccessful compression attempt (request ${last.turn}): ${last.outcome}${last.codes.length ? ` [${last.codes.join(", ")}]` : ""}.`] : []),
                     ].join("\n"),
                     title: `compression status (${report.candidates.length} candidates)`,
                     metadata: {
@@ -575,7 +584,7 @@ async function executeMessageCompression(deps, args, context) {
         return invalidContentResult("compress_message");
     const batchTopic = nonEmptyString(args.topic);
     const requests = args.content.map(item => {
-        const topic = nonEmptyString(item?.topic) ?? batchTopic;
+        const topic = nonEmptyString(item?.topic) ?? batchTopic ?? (item?.images !== undefined ? "Image descriptions" : undefined);
         return {
             mode: "message",
             topic: topic,
@@ -583,6 +592,7 @@ async function executeMessageCompression(deps, args, context) {
             content: item?.messageId,
             summary: item?.summary,
             messageRef: item?.messageId,
+            ...(item?.images !== undefined ? { images: item.images } : {}),
             ...(item?.rewriteBlockIds !== undefined ? { rewriteBlockIds: item.rewriteBlockIds } : {}),
         };
     });
@@ -692,8 +702,9 @@ async function executeCompressionTransaction(deps, context, messages, rawEntries
         }
         tierChanges = applyDirectedTierSelection(applied.state, plannedTiers.plan);
     }
-    if ((tierChanges?.changedBlockIds.length ?? 0) > 0 || removedRetrievalMessageIds.size > 0) {
-        recordProjectionEdit(applied.state, [...(tierChanges?.effectiveMessageIds ?? []), ...removedRetrievalMessageIds], tierChanges?.cutIds ?? []);
+    const describedMessageIds = applied.plans.flatMap(plan => plan.request.images ? plan.effectiveMessageIds : []);
+    if ((tierChanges?.changedBlockIds.length ?? 0) > 0 || removedRetrievalMessageIds.size > 0 || describedMessageIds.length > 0) {
+        recordProjectionEdit(applied.state, [...(tierChanges?.effectiveMessageIds ?? []), ...removedRetrievalMessageIds, ...describedMessageIds], tierChanges?.cutIds ?? []);
     }
     if (emergency) {
         const cuts = applied.blockIds.map(id => `__summary_${id}`);

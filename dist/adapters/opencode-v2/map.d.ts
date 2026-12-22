@@ -1,4 +1,4 @@
-import type { HostMessageEntry } from "../opencode/host-types.js";
+import type { HostMessageEntry, HostPart } from "../opencode/host-types.js";
 export interface V2ContentPart {
     readonly type: string;
     readonly [key: string]: unknown;
@@ -32,6 +32,7 @@ export interface ContextMapOptions {
     tokensFor?: (messageId: string) => V2TokenUsage | undefined;
     /** Project root used for HostAssistantMessage.path (archive metadata only). */
     projectRoot?: string;
+    decodeMediaMessage?: (schema: unknown, fields: Record<string, unknown>) => V2Message;
 }
 interface PartStash {
     part?: V2ContentPart;
@@ -72,6 +73,8 @@ export declare function createdAtFromId(id: string | undefined, reference?: numb
 export declare function errorText(error: unknown): string;
 /** Canonical text for V2 tool content (`Tool.Content[]`). */
 export declare function toolContentText(content: unknown): string;
+/** Older V2 archives embedded file URIs in output text and kept files in the result payload. */
+export declare function normalizeV2HandoffPart(part: HostPart): HostPart;
 /**
  * Map V2 context-hook messages onto V1 host entries.
  *
@@ -104,7 +107,7 @@ export interface V2SessionMessage {
 }
 /**
  * Map persisted V2 session history (`session.context`) onto V1 host entries for
- * the handoff/remote-capture readers. Ids, tool call ids and tool output text
+ * the handoff reader. Ids, tool call ids and tool output text
  * match {@link contextToHost} so durable state keyed by them stays consistent.
  */
 export declare function sessionHistoryToHost(history: ReadonlyArray<V2SessionMessage>, sessionID: string, projectRoot?: string): HostMessageEntry[];

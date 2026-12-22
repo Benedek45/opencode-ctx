@@ -3,7 +3,7 @@
 //
 // The V1 adapter (adapters/opencode/plugin.ts) stays the single implementation of
 // context-manager behavior: pipeline, durable archives, compression tools, tiers, control
-// server, handoff and remote-context bridge. This module binds it to the V2
+// server and handoff. This module binds it to the V2
 // plugin API by translating each V2 seam onto the V1 hook it replaces:
 //
 //   V2 seam                                   → V1 hook / facility
@@ -24,11 +24,15 @@
 // V2 they can only remain visible in the stored/displayed assistant text.
 
 import { CtxPlugin } from "../opencode/plugin.js";
-import { validateSummaryWorker } from "../opencode/config.js";
+import { validateMonitor, validateSummaryWorker } from "../opencode/config.js";
+import { healthMonitor, healthNote } from "../opencode/health-monitor.js";
 import { isSummaryWorkerSession } from "../opencode/summary-worker.js";
 import { assertWorkerCapabilities, registerWorkerAgent, V2SummaryWorkerTransport, SUMMARY_TITLE } from "./summary-worker.js";
 import { appendLogLine, ctxLogFile, resolveStorageDir } from "../opencode/services.js";
-import { contextFromHost, contextToHost, type V2Message, type V2ModelRef } from "./map.js";
+import { contextFromHost, contextToHost, type V2Message, type V2ModelRef, type V2TokenUsage } from "./map.js";
+import { trimNotices, withTrimmedNotices } from "./notices.js";
+import { promptDigests } from "./prompt-digest.js";
+import { toolSchemaTexts, unmanagedMessageTexts } from "./request-overhead.js";
 import {
   V2HostRuntime,
   type V2CommandInvocation,
@@ -40,6 +44,30 @@ export const CTX_V2_PLUGIN_ID = "context-manager";
 
 /** Context hooks slower than this are logged (they delay the model request). */
 const SLOW_CONTEXT_MS = 5_000;
+/** Sessions whose hidden message ids are remembered between requests. */
+const MAX_HIDDEN_SESSIONS = 64;
+
+function sameNotices(left: ReadonlyMap<number, string>, right: ReadonlyMap<number, string>): boolean {
+  return left.size === right.size && [...left].every(([index, text]) => right.get(index) === text);
+}
+
+type MediaDecoder = NonNullable<Parameters<typeof contextToHost>[1]["decodeMediaMessage"]>;
+
+// The server supplies its own Effect module to plugins. Decode with that
+// instance so media Assets are constructed by the server's schema, not ours.
+// Only media restored from an archive needs it, so a failed import must not
+// cancel the whole context transform.
+let mediaDecoder: Promise<MediaDecoder | undefined> | undefined;
+function hostMediaDecoder(logger: Logger): Promise<MediaDecoder | undefined> {
+  return mediaDecoder ??= import("effect").then(
+    ({ Schema }): MediaDecoder => (schema, fields) =>
+      Schema.decodeUnknownSync(Schema.toCodecJson(schema as never))(fields) as V2Message,
+    error => {
+      logger.warn("ctx-v2: the host Effect module is unavailable; restored images use plain message copies", error);
+      return undefined;
+    },
+  );
+}
 
 type V1Hook = (input: unknown, output?: unknown) => Promise<void>;
 
@@ -132,12 +160,15 @@ export function createCtxV2Plugin(deps: CtxV2PluginDependencies = {}): CtxV2Plug
       });
       hooks = await factory(runtime.pluginInput(worker?.sessionFacade()), options) as unknown as V1Hooks;
       const v1 = hooks;
+      const monitorOptions = validateMonitor((options.ctx as { monitor?: unknown } | undefined)?.monitor);
+      const monitor = monitorOptions.enabled ? healthMonitor(storageRoot(options)) : undefined;
 
       async function forwardEvent(event: V2EventLike): Promise<void> {
         if (!hooks) return;
         const data = (event.data ?? {}) as Record<string, unknown>;
         const sessionID = typeof data.sessionID === "string" ? data.sessionID : undefined;
         if (!sessionID) return;
+        if (event.type === "session.step.ended" && data.tokens) monitor?.usage(sessionID, data.tokens as V2TokenUsage);
         let status: string | undefined;
         if (event.type === "session.status") status = (data.status as { type?: string } | undefined)?.type;
         else if (event.type === "session.idle" || event.type.startsWith("session.execution.") && event.type !== "session.execution.started") status = "idle";
@@ -145,6 +176,7 @@ export function createCtxV2Plugin(deps: CtxV2PluginDependencies = {}): CtxV2Plug
         if (status === "idle" || status === "busy" || status === "retry") {
           await hooks.event({ event: { type: "session.status", properties: { sessionID, status: { type: status } } } });
         }
+        if (status === "idle") void deliverHealthNotes(sessionID);
       }
 
       // ── Tools ───────────────────────────────────────────────────────────────
@@ -219,6 +251,54 @@ export function createCtxV2Plugin(deps: CtxV2PluginDependencies = {}): CtxV2Plug
       }
 
       // ── Context (system accounting + message pipeline) ──────────────────────
+      /** Message ids hidden by each session's previous request, newest session last. */
+      const hiddenBySession = new Map<string, ReadonlySet<string>>();
+      function rememberHidden(sessionID: string, hidden: ReadonlySet<string>): void {
+        hiddenBySession.delete(sessionID);
+        hiddenBySession.set(sessionID, hidden);
+        if (hiddenBySession.size > MAX_HIDDEN_SESSIONS) hiddenBySession.delete(hiddenBySession.keys().next().value!);
+      }
+
+      async function rootSession(sessionID: string): Promise<string> {
+        let root = sessionID;
+        for (let depth = 0; depth < 8; depth++) {
+          const parent = await runtime.parentOf(root);
+          if (!parent) break;
+          root = parent;
+        }
+        return root;
+      }
+
+      /**
+       * Tell the user about possible plugin bugs. Only an idle chat gets a note: inside
+       * a tool loop it would be sent to the model and could cost the provider cache.
+       * Users do not read subagent chats, so their findings go to the parent.
+       */
+      async function deliverHealthNotes(idleID: string): Promise<void> {
+        if (!monitor || !monitorOptions.notify) return;
+        try {
+          const due: string[] = [];
+          for (const id of monitor.pendingSessions()) {
+            // Session calls only work from the plugin instance that serves the chat.
+            if (hiddenBySession.has(id) && await rootSession(id) === idleID) due.push(id);
+          }
+          if (due.length === 0 || runtime.status(idleID) !== "idle") return;
+          const findings = monitor.take(due);
+          if (findings.length === 0) return;
+          await ctx.session.synthetic({ sessionID: idleID, text: healthNote(findings, idleID), description: "ctx health", resume: false });
+        } catch (error) {
+          logger.warn("ctx-v2: could not deliver a health note", error);
+        }
+      }
+
+      function watchPrompt(sessionID: string, model: V2ModelRef | undefined, messages: V2Message[], head: string[]): void {
+        try {
+          monitor?.sent(sessionID, { model: `${model?.providerID}/${model?.id}`, ...promptDigests(messages, head) });
+        } catch (error) {
+          logger.debug(`ctx-v2: prompt check skipped: ${String(error)}`);
+        }
+      }
+
       await ctx.session.hook("context", event => onContext(event));
 
       async function onContext(event: {
@@ -247,30 +327,48 @@ export function createCtxV2Plugin(deps: CtxV2PluginDependencies = {}): CtxV2Plug
           const system = (event.system ?? [])
             .map(part => (typeof part?.text === "string" ? part.text : ""))
             .filter(text => text.length > 0);
-          await v1["experimental.chat.system.transform"](
-            {
-              sessionID,
-              model: { id: model?.id, providerID: model?.providerID, ...(limit ? { limit: { context: limit } } : {}) },
-            },
-            { system },
-          );
+          // The V1 system hook only measures its input, so request text without a
+          // host entry is counted there instead of inflating the learned ratio.
+          const measureOverhead = (trimmed: ReadonlyMap<number, string>, beforeMessages: boolean) =>
+            v1["experimental.chat.system.transform"](
+              {
+                sessionID,
+                ...(beforeMessages ? { ctxBeforeMessages: true } : {}),
+                model: { id: model?.id, providerID: model?.providerID, ...(limit ? { limit: { context: limit } } : {}) },
+              },
+              { system: [...system, ...unmanagedMessageTexts(event.messages, trimmed), ...toolSchemaTexts(event.tools)] },
+            );
+          const expected = trimNotices(event.messages, hiddenBySession.get(sessionID) ?? new Set());
+          await measureOverhead(expected, true);
 
           const plan = contextToHost(event.messages, {
             sessionID,
             model,
             tokensFor: id => runtime.usageFor(sessionID, id),
             projectRoot: runtime.projectRoot,
+            ...(event.messages.some(message => message?.constructor && "ast" in message.constructor)
+              ? { decodeMediaMessage: await hostMediaDecoder(logger) } : {}),
           });
           if (plan.entries.length === 0) return;
           const output = { messages: plan.entries };
           await v1["experimental.chat.messages.transform"]({ sessionID }, output);
-          const next = contextFromHost(output.messages, plan);
+          const visible = new Set(output.messages.map(entry => entry.info.id));
+          const hidden = new Set([...plan.origins.keys()].filter(id => !visible.has(id)));
+          rememberHidden(sessionID, hidden);
+          const trimmed = trimNotices(event.messages, hidden);
+          // This request hid or restored messages: correct the estimate measured above.
+          if (!sameNotices(expected, trimmed)) await measureOverhead(trimmed, false);
+          const next = contextFromHost(output.messages, withTrimmedNotices(plan, trimmed));
           event.messages.splice(0, event.messages.length, ...next);
+          watchPrompt(sessionID, model, event.messages, [...system, ...toolSchemaTexts(event.tools)]);
         } catch (error) {
           // Never break a turn: on any failure the host request stays unmodified.
           logger.warn("ctx-v2: context transform failed; sending unmodified context", error);
+          rememberHidden(sessionID, new Set());
+          monitor?.failure(sessionID, "unmanaged-request");
         } finally {
           const elapsed = Date.now() - started;
+          monitor?.timing(sessionID, { slow: elapsed >= SLOW_CONTEXT_MS, elapsedMs: elapsed, messages: inputCount });
           if (elapsed >= SLOW_CONTEXT_MS) {
             logger.info(`ctx-v2: slow context transform ${elapsed}ms for ${sessionID} (${inputCount} -> ${event.messages.length} messages)`);
           }
@@ -387,9 +485,13 @@ export function normalizeV2Options(options: Readonly<Record<string, unknown>>): 
   return copy;
 }
 
-function storageLogFile(options: Record<string, unknown>): string {
+function storageRoot(options: Record<string, unknown>): string {
   const managerOptions = options.ctx as { storagePath?: unknown } | undefined;
-  return ctxLogFile(resolveStorageDir(typeof managerOptions?.storagePath === "string" ? managerOptions.storagePath : undefined));
+  return resolveStorageDir(typeof managerOptions?.storagePath === "string" ? managerOptions.storagePath : undefined);
+}
+
+function storageLogFile(options: Record<string, unknown>): string {
+  return ctxLogFile(storageRoot(options));
 }
 
 /** Console plus the shared context-manager log file (V2 services discard plugin console output). */

@@ -17,7 +17,7 @@ import {
   planTierDemotions,
   selectActiveRootBlocks,
 } from "../core/contextTiers.js";
-import { CharTokenizer } from "../services/tokenizer.js";
+import { CalibratedTokenizer, CharTokenizer } from "../services/tokenizer.js";
 
 const tokenizer = new CharTokenizer();
 
@@ -167,6 +167,20 @@ describe("context tiers", () => {
     expect(catalog.blockIds[0]).toBe("b3");
     expect(catalog.text).not.toContain("b1");
     expect(catalog.text).not.toContain("summary");
+  });
+
+  test("catalog text does not change when the calibration ratio drifts", () => {
+    const blocks = Array.from({ length: 12 }, (_, i) => {
+      const value = block(`b${i + 1}`, i + 1);
+      value.projectionTier = "cold";
+      return value;
+    });
+    const config = { ...buildDefaultConfig("s").contextTiers, catalogMaxTokens: 60 };
+    const texts = [1, 1.4, 2.6, 6.9].map(ratio =>
+      buildColdCatalog(blocks, config, new CalibratedTokenizer(tokenizer, ratio), 1000).text);
+    expect(texts[0]).toContain("b12 |");
+    expect(texts[0]).not.toContain("b1 |");
+    expect(new Set(texts).size).toBe(1);
   });
 
   test("cold sources stay suppressed and exactly one catalog replaces summaries", () => {

@@ -1,6 +1,7 @@
 import type { NeutralMessage } from "../../types/neutral.js";
 import type { CoreState } from "../../types/state.js";
 import type { HostMessageEntry } from "./host-types.js";
+export { advanceTurnBasis } from "./request-clock.js";
 /** Clone host entries so host re-feeds and projected mutations never alias. */
 export declare function cloneHostEntries(entries: HostMessageEntry[]): HostMessageEntry[];
 /** Return completed tool outputs from an immutable raw host snapshot. */
@@ -28,13 +29,10 @@ export declare function completedToolOutputs(entries: HostMessageEntry[]): Array
  *   - parts[].ignored === true -> isIgnored on the message
  *
  * With state, use the raw-feed turn basis even for compressed/projected subsets.
- * Unknown hydrated entries conservatively use the current turn. Legacy state
- * without a basis is right-aligned to its monotonic clock; standalone callers
- * without state retain positional user-turn counting.
+ * Unknown hydrated entries conservatively use the current request coordinate.
+ * Standalone callers map the observed request positions without mutating state.
  */
-export declare function toNeutral(entries: HostMessageEntry[], state?: Pick<CoreState, "currentTurn" | "turnBasis" | "importedContext">): NeutralMessage[];
-/** Advance only from raw host history; projection/hydration must never tick the clock. */
-export declare function advanceTurnBasis(entries: HostMessageEntry[], state: CoreState): void;
+export declare function toNeutral(entries: HostMessageEntry[], state?: Pick<CoreState, "currentTurn" | "turnBasis">): NeutralMessage[];
 /**
  * Apply neutral-model mutations back onto the original opencode entries array.
  *

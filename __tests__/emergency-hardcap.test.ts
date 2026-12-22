@@ -35,7 +35,10 @@ function tool(id: string, name = "read", turn = 1): NeutralMessage {
   return { ...msg(id), parts: [{ type: "tool", callId: id, tool: name, turn, status: "completed",
     input: { path: `/src/${id}.ts`, command: "bun test" }, output: "result ".repeat(2000) }] };
 }
-const recent = () => [0, 1, 2, 3].map(i => msg(`u${100 + i}`, "continue", "user"));
+const recent = () => [
+  ...[0, 1, 2, 3].map(i => msg(`a${100 + i}`, "continuing")),
+  msg("u104", "continue", "user"),
+];
 function cfg() {
   const config = buildDefaultConfig("emergency");
   config.modelContextLimit = 1_000_000; config.hardCap = 5000; config.recencyGuardTurns = 0;
@@ -386,7 +389,7 @@ describe("real adapter emergency delivery", () => {
       expect(converted.stats.totalCompressRuns).toBe(0);
       const delivered = JSON.stringify(second.messages);
       expect(delivered).toContain("b1 | Emergency context preservation");
-      expect(delivered).toContain("Emergency blocks: 1");
+      expect(second.messages.at(-1)).toEqual(first.messages.at(-1)); // Same user request keeps its original status.
       expect(delivered).not.toContain("Keep the old requirement.");
       expect(delivered).not.toContain("EMERGENCY CONTEXT GAP");
       // The digest and the exact originals are in the archive.

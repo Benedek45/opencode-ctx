@@ -10,7 +10,7 @@
 //   - costRoi.enabled = false
 
 import type { CacheModel, CoreConfig } from "../../types/config.js";
-import type { CoreState } from "../../types/state.js";
+import { INITIAL_REQUEST_REUSE, type CoreState } from "../../types/state.js";
 import { resolveThreshold } from "../tokens.js";
 import { hasPendingProjectionRewrite } from "../projectionEdits.js";
 
@@ -18,7 +18,7 @@ import { hasPendingProjectionRewrite } from "../projectionEdits.js";
 export interface CostRoiInput {
   /** Tokens that would be saved by the prune. */
   nSaved: number;
-  /** Estimated number of future turns that will reuse the cache. */
+  /** Estimated number of future requests that will reuse the cache. */
   eTurns: number;
   /** Tokens remaining after the prune. */
   nAfter: number;
@@ -190,12 +190,12 @@ export function isColdCache(
  * previously a hardcoded constant baked into every ROI evaluation; it is now
  * only the cold-start prior for state.eTurnsEstimate.
  */
-export const DEFAULT_E_TURNS = 5;
+export const DEFAULT_E_TURNS = INITIAL_REQUEST_REUSE;
 
 /**
  * Build a CostRoiInput from config and context stats.
  *
- * `eTurns` (expected number of future turns that will reuse the cache) is
+ * `eTurns` (expected number of future requests that will reuse the cache) is
  * caller-supplied rather than hardcoded: pass `state.eTurnsEstimate` (see
  * recordCacheBust) so the formula reflects this session's observed cadence of
  * cache-busting events instead of a fixed guess.
@@ -236,7 +236,7 @@ export function buildCostRoiInput(
 const E_TURNS_EWMA_ALPHA = 0.3;
 /** Clamp bounds for the observed turn-gap sample before folding into the EWMA. */
 const E_TURNS_MIN = 1;
-const E_TURNS_MAX = 30;
+const E_TURNS_MAX = 120;
 
 /**
  * Record a cache-busting event (dedup/stale-error/near-dupe rewrite, or an
@@ -245,16 +245,16 @@ const E_TURNS_MAX = 30;
  * of the observed turn-gap since the previous bust.
  *
  * Rationale: E_turns in the Cost-ROI formula (N_saved * E_turns > (R-1) *
- * N_after) estimates how many future turns will reuse the cache if we DON'T
+ * N_after) estimates how many future requests will reuse the cache if we don't
  * bust it now — i.e. how long a prefix tends to stay both stable and worth
  * protecting in this session. The turn-gap between successive bust decisions
  * is a direct, session-grounded proxy for that cadence: a session that busts
- * the cache every 2 turns has a very different reuse profile than one that
- * goes 20 turns between busts, and a fixed constant cannot distinguish them.
+ * the cache every two requests has a different reuse profile from one that
+ * goes twenty requests between busts.
  *
  * The very first bust in a session only seeds `lastCacheBustTurn` (no prior
  * gap to measure); the EWMA starts adapting from the second bust onward. The
- * observed gap is clamped to [1, 30] turns before folding in, so a single
+ * observed gap is clamped to [1, 120] requests before folding in, so a single
  * anomalous outlier (e.g. a session that goes very long without any prune
  * activity) cannot swing the estimate to an extreme in one step.
  */

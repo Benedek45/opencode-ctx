@@ -1,6 +1,6 @@
 import type { ContextTierConfig } from "../types/config.js";
 import type { BlockMetadata, CoreState, RetrievalMode, TemporaryBlockRetrieval } from "../types/state.js";
-import type { Tokenizer } from "../services/tokenizer.js";
+import { type Tokenizer } from "../services/tokenizer.js";
 export interface TierDemotionPlan {
     blockIds: string[];
 }
@@ -49,10 +49,14 @@ export declare function applyTierDemotions(state: CoreState, plan: TierDemotionP
 export declare function planDirectedTierSelection(state: CoreState, selection: DirectedTierSelection, config: ContextTierConfig, tokenizer: Tokenizer, modelContextLimit: number): DirectedTierPlanResult;
 /** Apply one validated promotion/demotion batch and return cache-cut attribution. */
 export declare function applyDirectedTierSelection(state: CoreState, plan: DirectedTierPlan): TierDemotionResult;
-/** Build a stable newest-first catalog, adding only whole entries that fit. */
+/**
+ * Build a stable newest-first catalog, adding only whole entries that fit.
+ * The cap uses the uncalibrated count: the catalog sits at the start of the
+ * prompt, so a drifting calibration ratio must not change which entries fit.
+ */
 export declare function buildColdCatalog(blocks: BlockMetadata[], config: ContextTierConfig, tokenizer: Tokenizer, modelContextLimit: number): ColdCatalog;
 export declare function planTemporaryRetrieval(state: CoreState, blockId: string, mode: RetrievalMode, tokenCost: number, config: ContextTierConfig, modelContextLimit: number, currentTurn: number): RetrievalPlanResult;
 export declare function activateTemporaryRetrieval(state: CoreState, retrieval: TemporaryBlockRetrieval): void;
-/** A TTL of N covers exactly N turns: [activatedAtTurn, expiresAtTurn). */
+/** A TTL of N covers exactly N requests: [activatedAtTurn, expiresAtTurn). */
 export declare function expireTemporaryRetrievals(state: CoreState, currentTurn: number): TemporaryBlockRetrieval[];
 //# sourceMappingURL=contextTiers.d.ts.map

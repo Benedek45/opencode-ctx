@@ -7,11 +7,14 @@ export declare const EMERGENCY_USER_LIMIT = 32768;
 export declare const EMERGENCY_INVENTORY_LIMIT = 8192;
 export declare const EMERGENCY_RESOURCE_LIMIT = 64;
 export declare const EMERGENCY_GAP_PREFIX = "__ctx_emergency_gap_";
+type EmergencyRequest = CompressionRequest & {
+    summary: string;
+};
 export declare function buildEmergencyDigest(messages: NeutralMessage[], config: CoreConfig, tokenizer: Tokenizer): string;
 /** Maximal exact runs; never absorb intervening kept/covered/protected work. */
 export declare function emergencyRequests(messages: NeutralMessage[], state: CoreState, config: CoreConfig, tokenizer: Tokenizer, options?: {
     deferSilent?: boolean;
-}): CompressionRequest[];
+}): EmergencyRequest[];
 /** Budget pending digests, not only their shorter failure notices. This lets
  * legacy conversion and either cap pass select enough work before the archive
  * transaction, rather than discovering the digest overhead after committing. */
@@ -27,4 +30,5 @@ export declare function emergencyBlockStats(state: CoreState): {
     count: number;
     sourceTokens: number;
 };
+export {};
 //# sourceMappingURL=emergency.d.ts.map

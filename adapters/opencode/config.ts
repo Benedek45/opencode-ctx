@@ -8,7 +8,7 @@
 
 import type { AutomationConfig, CachePruneConfig, ContextTierConfig, CoreConfig, LayeredConfig, SummarizationConfig } from "../../types/config.js";
 import { resolveConfig } from "../../core/config.js";
-import { CACHE_MODEL_DEEPSEEK } from "../../core/defaults.js";
+import { CACHE_MODEL_ANTHROPIC, CACHE_MODEL_DEEPSEEK, CACHE_MODEL_OPENAI } from "../../core/defaults.js";
 import { DEFAULT_SESSION_CACHE, type SessionCacheOptions } from "./session-cache.js";
 
 /**
@@ -23,13 +23,13 @@ export interface CtxPluginOptions {
   sessionCache?: Partial<SessionCacheOptions>;
   /** Active profile: "documents" | "code" | "balanced". Default: "documents". */
   profile?: string;
-  /** Recency guard turns. Default: 10. */
+  /** Unclassified tool retention in provider requests. Default: 20. */
   recencyGuardTurns?: number;
   /** Model-driven compression request guard. Default: 3; 0 disables. */
   compressionRecencyRequests?: number;
   /** Per-tool retention classes; provider/model/runtime layers may override these. */
   toolClasses?: CoreConfig["toolClasses"];
-  /** Minimum turns between masking passes. Default: 3. */
+  /** Minimum requests between normal masking passes. Default: 10. */
   minRepruneInterval?: number;
   /** Minimum tokens a masking pass must recover. Default: 2000. */
   clearAtLeast?: number;
@@ -74,12 +74,28 @@ export interface CtxPluginOptions {
   };
   /** Tokenizer implementation. Char mode is fast and provider-calibrated. */
   tokenizer?: "auto" | "char" | "anthropic";
+  /** Self-monitoring for possible plugin bugs. `notify` adds a chat note; /ctx-health always works. Default: both on. */
+  monitor?: { enabled?: boolean; notify?: boolean };
   /** Opt-in isolated SDK summarizer; never inherits a paid/default model silently. */
   summaryWorker?: {
     enabled?: boolean; model?: string; timeoutMs?: number; cleanupTimeoutMs?: number;
     maxInputTokens?: number; maxOutputTokens?: number; minIntervalMs?: number;
     sdkVersion?: "v1" | "v2";
   };
+}
+
+export function validateMonitor(value: unknown): { enabled: boolean; notify: boolean } {
+  const result = { enabled: true, notify: true };
+  if (value === undefined) return result;
+  const options = record(value, "ctx.monitor");
+  rejectUnknown(options, Object.keys(result), "ctx.monitor");
+  for (const key of ["enabled", "notify"] as const) {
+    const setting = options[key];
+    if (setting === undefined) continue;
+    if (typeof setting !== "boolean") throw new Error(`ctx.monitor.${key} must be boolean`);
+    result[key] = setting;
+  }
+  return result;
 }
 
 export function validateSummaryWorker(value: unknown) {
@@ -201,7 +217,7 @@ export function buildCoreConfig(
 
   const providerOverrides = validateLayer(options.providers?.[providerID], `ctx.providers.${providerID}`);
   const providerLayer: LayeredConfig = {
-    cacheModel: selectCacheModel(providerID),
+    cacheModel: selectCacheModel(providerID, _modelID),
     ...(providerOverrides ?? {}),
   };
   const modelLayer = validateLayer(options.models?.[_modelID], `ctx.models.${_modelID}`);
@@ -450,12 +466,16 @@ export function validateRuntimeConfig(value: unknown): LayeredConfig {
  * object whose provider id is absent, and `providerID.includes(...)` on a
  * non-string would throw — which must never happen in a read-only hook.
  */
-function selectCacheModel(providerID: string | undefined): LayeredConfig["cacheModel"] {
+function selectCacheModel(providerID: string | undefined, modelID?: string): LayeredConfig["cacheModel"] {
   // opencode-go / DeepSeek: automatic-free, long TTL, high R
   if (typeof providerID === "string" && (providerID === "opencode-go" || providerID.includes("deepseek"))) {
     return CACHE_MODEL_DEEPSEEK;
   }
-  // Default: automatic-free with R=1 (conservative)
+  // Claude and GPT models are recognised by model id too, for gateway providers.
+  const model = typeof modelID === "string" ? modelID.toLowerCase() : "";
+  if (providerID === "anthropic" || model.includes("claude")) return CACHE_MODEL_ANTHROPIC;
+  if (providerID === "openai" || /(^|\/)gpt-/.test(model)) return CACHE_MODEL_OPENAI;
+  // Unknown provider: R=1, no cache to protect
   return { type: "automatic-free", R: 1, effectiveTtlSeconds: 3600 };
 }
 

@@ -3,7 +3,7 @@ import type { CoreConfig } from "../../types/config.js";
 /**
  * Determine whether a tool call is within the recency guard window.
  * Tool calls within `recencyGuardTurns` of the current turn are exempt.
- * Zero retention still preserves the current user turn (including tool loops).
+ * Zero retention still preserves tool results not yet seen by the model.
  */
 export declare function isWithinRecencyGuard(toolPart: ToolPart, currentTurn: number, config: CoreConfig): boolean;
 /**
@@ -32,7 +32,7 @@ export declare function getRetentionTurns(toolName: string, config: CoreConfig):
 export declare function buildTightenedRecencyConfig(config: CoreConfig, maxTurns: number): CoreConfig;
 /**
  * Determine whether a tool call is within its tiered retention window.
- * Uses per-tool retentionTurns from config, with a one-user-turn safety floor.
+ * Uses per-tool retentionTurns from config, with a one-request safety floor.
  */
 export declare function isWithinTieredRetention(toolPart: ToolPart, currentTurn: number, config: CoreConfig): boolean;
 /**

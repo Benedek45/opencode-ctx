@@ -7,9 +7,9 @@
 //   - per-assistant provider usage (V1 `info.tokens`)  ← `session.step.ended` events
 //   - model context limits (V1 `Provider.Model.limit`) ← `ctx.model.list()`
 //   - a read-only V1 `PluginInput` facade (`client.session.get/messages/status`,
-//     `client.config.get`, `client.provider.list`) for the handoff host reader,
-//     remote-context bridge and control-plane ownership checks.
-import { sessionHistoryToHost } from "./map.js";
+//     `client.config.get`, `client.provider.list`) for the handoff host reader
+//     and control-plane ownership checks.
+import { normalizeV2HandoffPart, sessionHistoryToHost } from "./map.js";
 const MAX_TRACKED_USAGE = 256;
 const MODEL_CACHE_MS = 60_000;
 const MODEL_LOOKUP_TIMEOUT_MS = 2_000;
@@ -124,6 +124,11 @@ export class V2HostRuntime {
         catch (error) {
             this.options.logger?.warn("ctx-v2: event handler failed", error);
         }
+    }
+    /** Parent of a subagent session; undefined for a chat the user opened. */
+    async parentOf(sessionID) {
+        const info = unwrapData(await this.ctx.session.get({ sessionID }));
+        return typeof info?.parentID === "string" && info.parentID ? info.parentID : undefined;
     }
     setStatus(sessionID, status) {
         this.observedStatuses.delete(sessionID);
@@ -278,6 +283,7 @@ export class V2HostRuntime {
             worktree: this.projectRoot,
             project: this.ctx.location.project,
             client: { session, config, provider },
+            normalizeHandoffPart: normalizeV2HandoffPart,
             ...(workerSession ? { workerStatus: (id) => runtime.workerStatus(id) ?? "unknown" } : {}),
         };
     }

@@ -33,7 +33,7 @@ function zeroRetentionConfig() {
 
 beforeEach(resetCounters);
 
-describe("current user turn is a mechanical pruning safety floor", () => {
+describe("current provider request is a mechanical pruning safety floor", () => {
   it("protects classified and unclassified tools at zero retention, but not the next turn", () => {
     const config = zeroRetentionConfig();
     for (const tool of ["read", "grep", "Read", "functions.read", "unknown"]) {
@@ -61,7 +61,8 @@ describe("current user turn is a mechanical pruning safety floor", () => {
     // The floor is not permanent protection; each strategy still works once old.
     expect(runNearDupe(messages, 11, config, state).nearDupeCount).toBe(1);
     expect(runDedup(messages, 11, config, state).dedupCount).toBe(1);
-    expect(runStaleError([error], 13, config, state).purgedCount).toBe(1);
+    expect(runStaleError([error], 19, config, state).purgedCount).toBe(0);
+    expect(runStaleError([error], 20, config, state).purgedCount).toBe(1);
   });
 
   for (const stage of ["cascade", "escalation", "policy-cap", "provider-cap"] as const) {
@@ -127,7 +128,7 @@ describe("current user turn is a mechanical pruning safety floor", () => {
     state.currentTurn = 6;
     // User-only text cannot be removed without being preserved in the digest.
     // Assistant work can be inventoried while keeping the current tool intact.
-    const old = { ...makeUserMessage(output), role: "assistant" as const };
+    const old = { ...makeUserMessage(output), role: "assistant" as const, turn: 1 };
     const current = makeToolMessage("read", { path: "/current" }, "needed result", 6);
     const messages = [old, ...Array.from({ length: 5 }, () => makeUserMessage("continue")), current];
     const result = runPipeline({ messages, state, config, nowMs: 1 }, { tokenizer, workspaceDir });

@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { SessionCache } from "../adapters/opencode/session-cache.js";
 import { SessionOwners } from "../adapters/opencode/session-owners.js";
-import { REMOTE_CONTEXT_BRIDGE_KEY } from "../adapters/opencode/remote-context-bridge.js";
 import { SessionCoordinator, sharedSessionCoordinator } from "../adapters/opencode/session-coordinator.js";
 import { ControlService } from "../adapters/opencode/control-service.js";
 import { validateSessionCache } from "../adapters/opencode/config.js";
@@ -528,7 +527,7 @@ function backend(label: string, listed = [`${label}-chat`]): ControlPlaneBackend
 }
 
 describe("shared workspace control service", () => {
-  test("verified exact-directory disposal releases only owned listener/bridge/status ports", async () => {
+  test("verified exact-directory disposal releases only owned listener and status ports", async () => {
     const root = await mkdtemp(join(tmpdir(), "ctx-disposed-owner-"));
     const a = join(root, "a"), b = join(root, "b");
     const statusCalls = new Map<string, number>();
@@ -543,21 +542,16 @@ describe("shared workspace control service", () => {
     const event = (hooks: Record<string, unknown>) => hooks.event as (
       input: { event: { type: string; properties: { directory: string } } },
     ) => Promise<void>;
-    const bridge = () => (globalThis as unknown as Record<symbol, Map<string, unknown>>)[REMOTE_CONTEXT_BRIDGE_KEY];
     try {
       const oldA = await CtxPlugin(input(a), options);
       const ownerB = await CtxPlugin(input(b), options);
       const currentA = await CtxPlugin(input(a), options);
-      const currentBridge = bridge().get(a);
       const service = (await import("../adapters/opencode/control-service.js")).sharedControlService(root);
       const server = service.listener;
       expect(server).toBeDefined();
-      expect(currentBridge).toBeDefined();
       await event(oldA)({ event: { type: "server.instance.disposed", properties: { directory: a } } });
       await event(ownerB)({ event: { type: "server.instance.disposed", properties: { directory: a } } });
       expect(service.listener).toBe(server);
-      expect(bridge().get(a)).toBe(currentBridge);
-      expect(bridge().has(b)).toBe(true);
       const sessionID = "owned-chat";
       const transform = currentA["experimental.chat.messages.transform"] as (
         input: { sessionID: string }, output: { messages: HostMessageEntry[] },
@@ -570,8 +564,6 @@ describe("shared workspace control service", () => {
       const beforeDisposal = statusCalls.get(a) ?? 0;
       await event(currentA)({ event: { type: "server.instance.disposed", properties: { directory: join(a, "..", "a") } } });
       expect(statusCalls.get(a) ?? 0).toBe(beforeDisposal);
-      expect(bridge().has(a)).toBe(false);
-      expect(bridge().has(b)).toBe(true);
       expect(service.listener).toBe(server);
       expect((await new FilesystemContentStore(root).loadSessionHistory(sessionID))?.rawEntries[0].info.id).toBe("owned-user");
       const reopened = await CtxPlugin(input(a), options);
@@ -588,7 +580,6 @@ describe("shared workspace control service", () => {
       expect(JSON.stringify(await reloaded.json())).toContain("preserve exact history");
       await event(reopened)({ event: { type: "server.instance.disposed", properties: { directory: a } } });
       await event(ownerB)({ event: { type: "server.instance.disposed", properties: { directory: b } } });
-      expect(bridge().has(b)).toBe(false);
       expect(service.listener).toBeUndefined();
       expect((await new FilePersistence(root).load(sessionID))?.sessionId).toBe(sessionID);
     } finally { await rm(root, { recursive: true, force: true }); }

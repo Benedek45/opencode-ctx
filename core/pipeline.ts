@@ -27,6 +27,7 @@ import {
   buildContextStatusText,
   appendNudgeToLastUser,
 } from "./nudges.js";
+import { isRealAssistant, isRealUser } from "./requests.js";
 import { runFinalize } from "./finalize.js";
 import { estimateContextTokens, estimateMessageTokens } from "./tokens.js";
 import { runStateGc } from "./stateGc.js";
@@ -64,6 +65,9 @@ export function runPipeline(
   services: PipelineServices
 ): PipelineResult & { offloadRequests: OffloadRequest[] } {
   const { messages, state, config, nowMs } = input;
+  const { request } = input;
+  const lastDelivery = state.contextTokenMetrics.lastDeliveredRequest;
+  const repeatedRequest = request != null && request.id === lastDelivery?.id;
   const { workspaceDir } = services;
   const emit = services.telemetry;
   const restoredCalls = new Set(upgradeNearDupeDecisions(state));
@@ -108,7 +112,7 @@ export function runPipeline(
   }
 
   // The adapter associates provider usage with the exact prior outbound request
-  // (assistant.parentID -> persisted pending sample) and updates calibration
+  // (raw request tail -> first subsequent assistant) and updates calibration
   // before entering the pure core. Apply that model-specific ratio exactly once.
   const tokenizer: Tokenizer =
     state.tokenCalibration.sampleCount > 0 &&
@@ -211,8 +215,8 @@ export function runPipeline(
     modelContextLimit: config.modelContextLimit,
   });
 
-  // Stage 3c: Nudge-escalation masking — if LAST turn's escalation state shows
-  // sustained non-compliance (>= ESCALATION_STREAK_THRESHOLD consecutive turns
+  // Stage 3c: Nudge-escalation masking — if the prior request's escalation state shows
+  // sustained non-compliance (>= ESCALATION_STREAK_THRESHOLD consecutive requests
   // at "upper"/"safety-cap" with no intervening compress run), force one extra
   // masking pass with a tightened recency guard, mirroring hardCap's Phase 1 but
   // firing BEFORE the hard cap instead of waiting for the token ceiling.
@@ -230,7 +234,10 @@ export function runPipeline(
   // A prior streak already establishes ignored actionable nudges. Mechanical
   // masking has its own age guard; it needs no current compression candidate.
   const unacknowledgedAttempt = (state.nudgeEscalation.attempts ?? 0) > (state.nudgeEscalation.attemptsAtLastCheck ?? 0);
-  const escalationDue = modelCompression && !unacknowledgedAttempt
+  // The streak only changes when a nudge is delivered. Escalating on every later
+  // request of that tool loop would rewrite the cached prefix each time.
+  const midLoop = request != null && request.userMessageId === undefined;
+  const escalationDue = modelCompression && !repeatedRequest && !midLoop && !unacknowledgedAttempt
     && shouldForceMechanicalEscalation(state.nudgeEscalation);
   if (escalationDue && automaticPruning) {
     // buildTightenedRecencyConfig clamps BOTH recencyGuardTurns and every tool
@@ -315,7 +322,7 @@ export function runPipeline(
   // 92% policy cap. Respect those edits while there is room, but never let them
   // bypass the provider's actual context limit. This second pass uses the model
   // limit itself, not the lower policy cap.
-  const previousRequestTokens = state.contextTokenMetrics.lastRequestTokens;
+  const previousRequestTokens = repeatedRequest ? lastDelivery?.previousTokens : state.contextTokenMetrics.lastRequestTokens;
   const emergency = emergencyBlockStats(state);
   const compressionTarget = resolveCompressionTarget(config);
   const preEmergencyTokens = estimateContextTokens(afterOverrides, tokenizer) + (config.systemPromptTokens || 0);
@@ -332,7 +339,9 @@ export function runPipeline(
     buildContextStatusText(reserveMetrics, modelCompression),
     buildNudgeText("safety-cap", preEmergencyTokens, budget.effectiveBudget, state.nudgeEscalation.ignoredStreak + 1),
   ].filter(Boolean).join("\n\n");
-  const contextSuffixReserve = input.injectContextStatus ? tokenizer.countTokens(reserveText) + 128 : 0;
+  const anchorText = state.contextTokenMetrics.anchoredStatus?.text ?? "";
+  const contextSuffixReserve = input.injectContextStatus
+    ? tokenizer.countTokens(reserveText) + tokenizer.countTokens(anchorText) + 128 : 0;
   // Finalize adds one visible ref tag to each eligible message after this cap.
   // Reserve the exact current overhead up front; pruning can only reduce it.
   const beforeFinalizeTokens = estimateContextTokens(afterOverrides, tokenizer);
@@ -393,29 +402,30 @@ export function runPipeline(
   // Even if the cap could not meet the conservative worst-case reserve, build
   // the exact suffix and admit it when the fully counted request still fits.
   const mayInjectContextStatus = input.injectContextStatus === true;
-  const conversationTail = [...finalizedBase].reverse().find(message => !message.isIgnored && !message.isSummary);
-  const latestUser = [...finalizedBase].reverse().find(message => !message.isIgnored && message.role === "user");
-  const freshUserTurn = conversationTail?.role === "user" && conversationTail.id === latestUser?.id;
+  const newestFirst = [...finalizedBase].reverse();
+  const conversationTail = request === undefined
+    ? newestFirst.find(message => isRealUser(message) || (isRealAssistant(message) && !message.isInFlight))
+    : undefined;
+  const userTarget = request?.userMessageId ?? (conversationTail && isRealUser(conversationTail) ? conversationTail.id : undefined);
+  const latestUser = newestFirst.find(isRealUser);
   const persistedAnchor = state.contextTokenMetrics.anchoredStatus;
-  const emergencyMarker = emergency.count
-    ? ` Emergency blocks: ${emergency.count}; ~${emergency.sourceTokens} archived source tokens.` : "";
-  // A changed emergency graph is already one explicit projection edit. Refresh
-  // its accounting once, even in a tool loop; do not advance the user nudge clock.
-  const refreshEmergencyStatus = emergencyMarker
-    ? !persistedAnchor?.text.includes(emergencyMarker)
-    : persistedAnchor?.text.includes(" Emergency blocks:") === true;
-  const reusableAnchor = !freshUserTurn
-    && latestUser !== undefined
-    && persistedAnchor?.userMessageId === latestUser.id
-      ? persistedAnchor
-      : undefined;
-  let deliveredSuffix = "";
+  const reusableAnchor = persistedAnchor && (persistedAnchor.userMessageId === latestUser?.id || !latestUser)
+    ? persistedAnchor : undefined;
+  const anchoredBase = mayInjectContextStatus && reusableAnchor
+    ? appendNudgeToLastUser(finalizedBase, reusableAnchor.text, reusableAnchor.userMessageId) : finalizedBase;
+  const freshUserTarget = userTarget && (!repeatedRequest || reusableAnchor?.userMessageId !== userTarget)
+    && finalizedBase.some(message => message.id === userTarget && message.parts.some(part => part.type === "text"))
+    ? userTarget : undefined;
+  // Deliver only on a fresh user message. Text on the newest tool result would
+  // have to move on the next request, which rewrites the cached prompt tail.
+  const canDeliver = !mayInjectContextStatus || Boolean(freshUserTarget);
+  let freshSuffix = "";
   let statusConverged = !mayInjectContextStatus;
   // The status contains its own count. Iterate to a fixed point (normally two
   // passes; extra passes cover digit-width and tokenizer boundary changes).
   for (let iteration = 0; iteration < 32; iteration++) {
-    nudgeLevel = freshUserTurn && modelCompression ? getNudgeLevel(predictedTokens, config) : "none";
-    updatedEscalation = freshUserTurn
+    nudgeLevel = canDeliver && modelCompression ? getNudgeLevel(predictedTokens, config) : "none";
+    updatedEscalation = canDeliver && !repeatedRequest
       ? updateNudgeEscalation(
           nudgeLevel,
           state.stats.totalCompressRuns,
@@ -434,11 +444,10 @@ export function runPipeline(
     };
     contextStatusText = buildContextStatusText(contextMetrics, modelCompression, compressionCandidates);
     nudgeText = buildNudgeText(nudgeLevel, predictedTokens, budget.effectiveBudget, updatedEscalation.ignoredStreak, compressionCandidates);
-    const freshSuffix = [contextStatusText, nudgeText].filter(Boolean).join("\n\n");
-    deliveredSuffix = freshUserTurn || refreshEmergencyStatus ? freshSuffix : reusableAnchor?.text ?? "";
-    withContextStatus = mayInjectContextStatus
-      ? appendNudgeToLastUser(finalizedBase, deliveredSuffix, reusableAnchor?.userMessageId)
-      : finalizedBase;
+    freshSuffix = [contextStatusText, nudgeText].filter(Boolean).join("\n\n");
+    withContextStatus = !mayInjectContextStatus ? finalizedBase
+      : freshUserTarget ? appendNudgeToLastUser(finalizedBase, freshSuffix, freshUserTarget)
+      : anchoredBase;
     const next = estimateContextTokens(withContextStatus, tokenizer) + (config.systemPromptTokens || 0);
     if (next === predictedTokens) {
       statusConverged = true;
@@ -451,8 +460,9 @@ export function runPipeline(
   // text itself push an otherwise valid request beyond the provider limit.
   const injectedTokens = estimateContextTokens(withContextStatus, tokenizer) + (config.systemPromptTokens || 0);
   if (mayInjectContextStatus && (!statusConverged || injectedTokens > config.modelContextLimit)) {
-    withContextStatus = finalizedBase;
-    predictedTokens = basePostCascadeTokens;
+    const anchoredTokens = estimateContextTokens(anchoredBase, tokenizer) + (config.systemPromptTokens || 0);
+    withContextStatus = anchoredTokens <= config.modelContextLimit ? anchoredBase : finalizedBase;
+    predictedTokens = withContextStatus === anchoredBase ? anchoredTokens : basePostCascadeTokens;
     // Nothing was delivered, so do not advance the "model ignored this nudge"
     // streak or claim an injected compression request.
     nudgeLevel = "none";
@@ -468,13 +478,15 @@ export function runPipeline(
     };
     contextStatusText = "";
     nudgeText = undefined;
-    if (freshUserTurn) delete state.contextTokenMetrics.anchoredStatus;
-  } else if (mayInjectContextStatus && (freshUserTurn || refreshEmergencyStatus) && latestUser && deliveredSuffix) {
+    if (freshUserTarget) delete state.contextTokenMetrics.anchoredStatus;
+  } else if (mayInjectContextStatus && freshUserTarget && freshSuffix) {
     state.contextTokenMetrics.anchoredStatus = {
-      userMessageId: latestUser.id,
-      text: deliveredSuffix,
+      userMessageId: freshUserTarget,
+      text: freshSuffix,
     };
   }
+  if (!canDeliver) contextStatusText = withContextStatus === anchoredBase ? reusableAnchor?.text ?? "" : "";
+  if (request) state.contextTokenMetrics.lastDeliveredRequest = { id: request.id, previousTokens: previousRequestTokens };
   state.nudgeEscalation = updatedEscalation;
   const injectCompress = modelCompression && compressionCandidates.candidates.length > 0 && shouldInjectCompress(nudgeLevel);
   if (modelCompression && compressionCandidates.candidates.length > 0

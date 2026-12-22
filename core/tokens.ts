@@ -7,6 +7,10 @@ import type { Tokenizer } from "../services/tokenizer.js";
 /** Estimate tokens for a single part. */
 export function estimatePartTokens(part: NeutralPart, tokenizer: Tokenizer): number {
   switch (part.type) {
+    // Resolution and provider tiling are not comparable across hosts. Use a
+    // fixed planning estimate independent of serialized byte length.
+    case "image":
+      return part.description === undefined ? 768 : tokenizer.countTokens(part.description);
     case "text":
       return tokenizer.countTokens(part.text);
     case "reasoning":
@@ -17,8 +21,7 @@ export function estimatePartTokens(part: NeutralPart, tokenizer: Tokenizer): num
       const inputStr = typeof part.input === "string"
         ? part.input
         : JSON.stringify(part.input);
-      const outputStr = part.output ?? "";
-      return tokenizer.countTokens(inputStr) + tokenizer.countTokens(outputStr);
+      return tokenizer.countTokens(inputStr) + tokenizer.countTokens(part.output ?? "");
     }
     case "summary-block":
       return tokenizer.countTokens(part.text);
@@ -37,7 +40,8 @@ export function estimatePartTokens(part: NeutralPart, tokenizer: Tokenizer): num
  * previous turn instead of reflecting the current projected context window.
  */
 export function estimateMessageTokens(msg: NeutralMessage, tokenizer: Tokenizer): number {
-  return msg.parts.reduce((sum, p) => sum + estimatePartTokens(p, tokenizer), 0);
+  return msg.parts.reduce((sum, p) => sum + estimatePartTokens(p, tokenizer),
+    msg.imageRefTag ? tokenizer.countTokens(msg.imageRefTag) : 0);
 }
 
 /** Estimate total tokens for a list of messages. */

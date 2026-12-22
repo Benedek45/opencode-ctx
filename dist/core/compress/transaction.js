@@ -1,13 +1,15 @@
 // PolyForm Noncommercial License 1.0.0 — see LICENSE
 // Pure planning and transactional application for compression graph updates.
 import { cloneCoreState } from "../../types/state.js";
-import { estimateMessageTokens } from "../tokens.js";
+import { estimateMessageTokens, estimatePartTokens } from "../tokens.js";
 import { matchesGlob } from "../glob.js";
+import { isRealAssistant } from "../requests.js";
+import { imageDescriptionText, withImageDescriptions } from "./images.js";
 function blockFromMessage(message) {
     for (const part of message.parts)
         if (part.type === "summary-block")
             return part.blockId;
-    return undefined;
+    return message.imageBlockId;
 }
 function resolveMessage(ref, messages) {
     return messages.find(message => message.id === ref || message.ref === ref || blockFromMessage(message) === ref);
@@ -56,6 +58,8 @@ function serializeMessage(message) {
             return part.text;
         if (part.type === "step-start")
             return part.label ?? "";
+        if (part.type === "image")
+            return "";
         const input = typeof part.input === "string" ? part.input : JSON.stringify(part.input);
         return `[TOOL: ${part.tool}]\nInput: ${input}\nOutput: ${part.output ?? ""}`;
     }).filter(Boolean).join("\n");
@@ -147,10 +151,8 @@ export function compressionRequestAges(messages) {
     for (let i = messages.length - 1; i >= 0; i--) {
         const message = messages[i];
         ages.set(message.id, requestsAfter);
-        if (message.role === "assistant" && !message.id.startsWith("__")
-            && !message.isSummary && !message.isManualReplacement) {
+        if (isRealAssistant(message) && !message.isInFlight)
             requestsAfter++;
-        }
     }
     return ages;
 }
@@ -194,7 +196,7 @@ export function buildCompressionIndex(state) {
     const index = new Map();
     for (const raw of state.blockRegistry.values()) {
         const block = legacyBlock(raw);
-        if (!block.active || block.consumed)
+        if (!block.active || block.consumed || block.imageDescriptions)
             continue;
         for (const messageId of block.effectiveMessageIds) {
             index.set(messageId, { messageId, replacedByBlockId: block.blockId, masked: false, offloaded: false });
@@ -211,7 +213,8 @@ export function planCompressionBatch(input) {
     const ages = config.compressionRecencyRequests > 0 ? compressionRequestAges(messages) : new Map();
     requests.forEach((request, index) => {
         let malformed = false;
-        for (const [field, value] of [["topic", request.topic], ["summary", request.summary]]) {
+        const fields = request.images === undefined ? [["topic", request.topic], ["summary", request.summary]] : [["topic", request.topic]];
+        for (const [field, value] of fields) {
             // Tool arguments are untrusted model output; a missing field must be a
             // validation error, never a TypeError that aborts the whole tool call.
             if (typeof value !== "string") {
@@ -265,6 +268,54 @@ export function planCompressionBatch(input) {
         if (request.origin !== "emergency" && selected.length && isRecent(selected, config.compressionRecencyRequests, ages)) {
             errors.push({ index, code: "recent-range", message: `target intersects the last ${config.compressionRecencyRequests} model requests (compression recency guard)` });
         }
+        if (request.images !== undefined) {
+            const message = selected[0];
+            const fail = (message) => errors.push({ index, code: "invalid-image", message });
+            if (request.mode !== "message" || request.origin || request.rewriteBlockIds || request.summary !== undefined) {
+                fail("images require a message target and cannot be combined with summary or rewriteBlockIds");
+                return;
+            }
+            if (!message)
+                return;
+            if (message.role === "system" || message.isIgnored || message.isSummary || message.isManualReplacement || message.imageBlockId) {
+                fail("choose an uncompressed visible message with images; restore its image block before describing more images in it");
+                return;
+            }
+            if (message.parts.some(part => part.type === "tool" && (part.status === "pending" || part.status === "running"))) {
+                errors.push({ index, code: "partial-tool-lifecycle", message: "wait until the message's tools finish before describing its images" });
+                return;
+            }
+            const sourceImages = message.parts.filter((part) => part.type === "image" && part.description === undefined);
+            const available = new Set(sourceImages.map(image => image.index));
+            const seen = new Set();
+            if (!Array.isArray(request.images) || request.images.length === 0 || request.images.length > available.size || !request.images.every(image => {
+                if (!image || !Number.isSafeInteger(image.index) || seen.has(image.index)
+                    || !available.has(image.index)
+                    || typeof image.description !== "string" || !image.description.trim())
+                    return false;
+                seen.add(image.index);
+                return true;
+            })) {
+                fail(`supply distinct existing image indexes and non-empty descriptions (available: ${sourceImages.map(image => image.index).join(", ") || "none"})`);
+                return;
+            }
+            if (occupied.has(message.id))
+                errors.push({ index, code: "overlap", message: "batch targets overlap" });
+            occupied.add(message.id);
+            const images = request.images.map(image => ({ index: image.index, description: image.description.trim() })).sort((a, b) => a.index - b.index);
+            const finalSummary = images.map(imageDescriptionText).join("\n");
+            const sourceTokens = sourceImages.filter(image => seen.has(image.index)).reduce((total, image) => total + estimatePartTokens(image, tokenizer), 0);
+            const summaryTokens = images.reduce((total, image) => total + tokenizer.countTokens(imageDescriptionText(image)), 0);
+            const netTokens = sourceTokens - summaryTokens;
+            if (netTokens < Math.max(1, config.summarization.minNetSavingsTokens ?? 0)) {
+                errors.push({ index, code: "insufficient-savings", message: `image descriptions save ${netTokens} tokens, below the configured minimum` });
+            }
+            const ref = request.messageRef ?? message.id;
+            plans.push({ request: { ...request, images }, directMessageIds: [message.id], effectiveMessageIds: [message.id],
+                directToolCallIds: toolIds(selected), effectiveToolCallIds: toolIds(selected), consumedBlockIds: [],
+                anchorMessageId: message.id, startRef: ref, endRef: ref, protectedContent: [], finalSummary, sourceTokens, summaryTokens, netTokens });
+            return;
+        }
         const consumedBlockIds = [...new Set(selected.map(blockFromMessage).filter((id) => Boolean(id)))];
         const directMessageIds = selected.map(message => message.id);
         const effectiveMessageIds = [];
@@ -301,7 +352,8 @@ export function planCompressionBatch(input) {
         // Mechanical digests already preserve bounded users and all mandatory content.
         // Do not interpret historical `(bN)` strings as model-authored placeholders.
         const preserved = request.origin === "emergency" ? [] : protectedContent(selected, config);
-        const summaryWithProtected = preserved.length ? `${request.summary}\n\n${preserved.join("\n\n")}` : request.summary;
+        const summary = request.summary ?? "";
+        const summaryWithProtected = preserved.length ? `${summary}\n\n${preserved.join("\n\n")}` : summary;
         // Model-supplied: accept only string ids naming blocks inside this target whose
         // current summary is archived, so the superseded text stays retrievable.
         const requestedRewrites = request.rewriteBlockIds ?? [];
@@ -337,7 +389,7 @@ export function planCompressionBatch(input) {
         const sourceTokens = selected.reduce((sum, message) => {
             const nestedId = blockFromMessage(message);
             const nested = nestedId ? state.blockRegistry.get(nestedId) : undefined;
-            return sum + (nested?.sourceTokens ?? estimateMessageTokens(message, tokenizer));
+            return sum + (nested && !nested.imageDescriptions ? nested.sourceTokens : estimateMessageTokens(message, tokenizer));
         }, 0);
         const summaryTokens = tokenizer.countTokens(finalSummary);
         const netTokens = sourceTokens - summaryTokens;
@@ -398,6 +450,7 @@ export function applyCompressionBatch(input) {
             }
         }
         const meta = {
+            ...(plan.request.images ? { imageDescriptions: plan.request.images } : {}),
             blockId,
             origin: plan.request.origin,
             runId,
@@ -434,20 +487,27 @@ export function applyCompressionBatch(input) {
         state.blockRegistry.set(blockId, meta);
         state.activeByAnchorMessageId.set(meta.anchorMessageId, blockId);
         state.latestSummaryBlockId = blockId;
-        const source = new Set(meta.effectiveMessageIds);
-        messages = messages.map(message => source.has(message.id) || plan.directMessageIds.includes(message.id) ? { ...message, isIgnored: true } : message);
-        const foundInsertAt = messages.findIndex(message => message.id === meta.anchorMessageId);
-        const insertAt = foundInsertAt < 0 ? messages.length : foundInsertAt;
-        const anchorCreatedAt = messages[insertAt]?.createdAt ?? input.nowMs;
-        messages.splice(insertAt, 0, {
-            id: `__summary_${blockId}`,
-            ref: blockId,
-            role: "assistant",
-            sessionId: state.sessionId,
-            createdAt: anchorCreatedAt,
-            isSummary: true,
-            parts: [{ type: "summary-block", blockId, text: meta.summaryText }],
-        });
+        if (meta.imageDescriptions) {
+            const { imageDescriptions } = meta;
+            messages = messages.map(message => message.id === meta.anchorMessageId
+                ? withImageDescriptions(message, blockId, imageDescriptions) : message);
+        }
+        else {
+            const source = new Set(meta.effectiveMessageIds);
+            messages = messages.map(message => source.has(message.id) || plan.directMessageIds.includes(message.id) ? { ...message, isIgnored: true } : message);
+            const foundInsertAt = messages.findIndex(message => message.id === meta.anchorMessageId);
+            const insertAt = foundInsertAt < 0 ? messages.length : foundInsertAt;
+            const anchorCreatedAt = messages[insertAt]?.createdAt ?? input.nowMs;
+            messages.splice(insertAt, 0, {
+                id: `__summary_${blockId}`,
+                ref: blockId,
+                role: "assistant",
+                sessionId: state.sessionId,
+                createdAt: anchorCreatedAt,
+                isSummary: true,
+                parts: [{ type: "summary-block", blockId, text: meta.summaryText }],
+            });
+        }
         if (plan.request.origin !== "emergency")
             state.stats.totalCompressRuns++;
         if (plan.request.origin === "emergency") {

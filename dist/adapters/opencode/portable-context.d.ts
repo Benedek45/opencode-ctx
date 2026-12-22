@@ -1,3 +1,4 @@
+import type { ImageDescription } from "../../types/state.js";
 export interface PortableBinding {
     path: string;
     blobId: string;
@@ -31,6 +32,7 @@ export interface PortableRecord {
     parts: PortablePart[];
 }
 export interface PortableRoot {
+    imageDescriptions?: ImageDescription[];
     id: string;
     topic: string;
     summaryBlobId: string;
@@ -53,7 +55,7 @@ export interface PortablePayload {
 }
 export interface PortableBundle {
     format: "ctx-context";
-    version: 1;
+    version: 1 | 2;
     mode: "handoff";
     payload: PortablePayload;
     sha256: string;

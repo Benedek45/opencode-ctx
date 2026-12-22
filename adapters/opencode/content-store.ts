@@ -730,6 +730,19 @@ export class FilesystemContentStore implements ContentStore {
     return operation;
   }
 
+  /** Ids without a blob file. Stats only: no index, write queue or repair. */
+  async missingBlobs(ids: readonly string[]): Promise<string[]> {
+    const missing: string[] = [];
+    for (const id of ids) {
+      try { await stat(blobPath(this.blobsDir, id)); }
+      catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        missing.push(id);
+      }
+    }
+    return missing;
+  }
+
   private async getExclusive(id: string, publish = true): Promise<ContentRecord | undefined> {
     validateBlobId(id);
     const index = await this.loadIndex();

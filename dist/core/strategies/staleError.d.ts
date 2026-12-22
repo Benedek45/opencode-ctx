@@ -2,6 +2,8 @@ import type { NeutralMessage } from "../../types/neutral.js";
 import type { CoreConfig } from "../../types/config.js";
 import type { CoreState } from "../../types/state.js";
 import type { TelemetryEvent } from "../../types/telemetry.js";
+/** Default request age after which an errored tool call's input is purged. */
+export declare const DEFAULT_STALE_ERROR_TURNS = 10;
 /** Result of the stale-error pass. */
 export interface StaleErrorResult {
     messages: NeutralMessage[];

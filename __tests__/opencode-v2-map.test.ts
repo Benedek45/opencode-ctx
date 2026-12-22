@@ -162,6 +162,29 @@ describe("opencode v2 context mapping", () => {
     expect(rebuilt[3]).toBe(original[3]);
   });
 
+  it("rebuilds image descriptions inside tool results without changing the tool lifecycle", () => {
+    const original = conversation();
+    const file = (name: string, data: string) => ({ type: "file", name, mime: "image/png", uri: `data:image/png;base64,${data}` });
+    const first = file("keep.png", "YQ==");
+    const second = file("describe.png", "Yg==");
+    const originalParts = [{ type: "text", text: "Before" }, first, second, { type: "text", text: "After" }];
+    const result = original[2].content[0];
+    original[2] = new FakeMessage({ ...original[2], content: [{ ...result, result: { type: "content", value: originalParts } }] });
+    const plan = contextToHost(original, { sessionID: "ses_1" });
+    const entries = structuredClone(plan.entries);
+    const tool = entries[1].parts.find(part => part.type === "tool") as HostToolPart;
+    if (tool.state.status !== "completed") throw new Error("expected a completed tool call");
+    expect(tool.state.attachments?.map(attachment => attachment.filename)).toEqual(["keep.png", "describe.png"]);
+    expect(tool.state.output).not.toContain("base64");
+    tool.state.ctxImageDescriptions = [{ attachmentIndex: 1, index: 2, description: "[Image 2 description] A line chart." }];
+    const rebuilt = contextFromHost(entries, plan);
+    expect(rebuilt[1].content).toEqual(original[1].content);
+    expect(rebuilt[2].content[0]).toMatchObject({ ...result, result: { type: "content", value: [
+      originalParts[0], first, { type: "text", text: "[Image 2 description] A line chart." }, originalParts[3],
+    ] } });
+    expect(contextFromHost(plan.entries, plan)[2]).toBe(original[2]);
+  });
+
   it("drops a removed assistant together with its tool results and keeps passthrough order", () => {
     const original = conversation();
     const plan = contextToHost(original, { sessionID: "ses_1" });
@@ -228,7 +251,7 @@ describe("opencode v2 session history mapping", () => {
         content: [
           { type: "reasoning", text: "thinking" },
           { type: "tool", id: "call_1", name: "read", state: { status: "completed", input: { filePath: "/a.ts" }, content: [{ type: "text", text: "FILE CONTENTS" }] }, time: { created: T0 } },
-          { type: "tool", id: "call_2", name: "remote_submit", state: { status: "running", input: { task: "x" }, metadata: {} }, time: { created: T0 } },
+          { type: "tool", id: "call_2", name: "long_task", state: { status: "running", input: { task: "x" }, metadata: {} }, time: { created: T0 } },
         ],
       },
       { id: "msg_sys", type: "system", time: { created: T0 + 12 }, text: "ignored" },
@@ -241,7 +264,7 @@ describe("opencode v2 session history mapping", () => {
     expect((assistant.info as { tokens: unknown }).tokens).toEqual({ input: 100, output: 5, reasoning: 0, cache: { read: 50, write: 0 } });
     const tools = assistant.parts.filter(part => part.type === "tool") as HostToolPart[];
     expect(tools[0]).toMatchObject({ callID: "call_1", state: { status: "completed", output: "FILE CONTENTS" } });
-    expect(tools[1]).toMatchObject({ callID: "call_2", tool: "remote_submit", state: { status: "running" } });
+    expect(tools[1]).toMatchObject({ callID: "call_2", tool: "long_task", state: { status: "running" } });
 
     const contextPlan = contextToHost(conversation(), { sessionID: "ses_1" });
     const contextTool = contextPlan.entries[1].parts.find(part => part.type === "tool") as HostToolPart;

@@ -9,7 +9,7 @@ import { findToolClassKey } from "../glob.js";
 /**
  * Determine whether a tool call is within the recency guard window.
  * Tool calls within `recencyGuardTurns` of the current turn are exempt.
- * Zero retention still preserves the current user turn (including tool loops).
+ * Zero retention still preserves tool results not yet seen by the model.
  */
 export function isWithinRecencyGuard(
   toolPart: ToolPart,
@@ -67,7 +67,7 @@ export function buildTightenedRecencyConfig(config: CoreConfig, maxTurns: number
 
 /**
  * Determine whether a tool call is within its tiered retention window.
- * Uses per-tool retentionTurns from config, with a one-user-turn safety floor.
+ * Uses per-tool retentionTurns from config, with a one-request safety floor.
  */
 export function isWithinTieredRetention(
   toolPart: ToolPart,

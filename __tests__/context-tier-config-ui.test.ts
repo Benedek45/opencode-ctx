@@ -20,7 +20,7 @@ describe("contextTiers config validation", () => {
       warmMaxAgeTurns: 50,
       catalogMaxTokens: "1%",
       retrievalMaxTokens: "8%",
-      retrievalTtlTurns: 2,
+      retrievalTtlTurns: 20,
     });
   });
 
@@ -42,7 +42,7 @@ describe("contextTiers config validation", () => {
       { contextTiers: { catalogMaxTokens: "2%" }, automation: { modelCompression: false } }
     );
     expect(built.contextTiers.catalogMaxTokens).toBe("2%");
-    expect(built.contextTiers.retrievalTtlTurns).toBe(2);
+    expect(built.contextTiers.retrievalTtlTurns).toBe(20);
     expect(built.automation).toEqual({ automaticPruning: false, modelCompression: false });
   });
 

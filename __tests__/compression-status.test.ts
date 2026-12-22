@@ -122,7 +122,7 @@ describe("compression status and model attempts", () => {
     expect(fx.state().nudgeEscalation.attempts).toBe(1);
     expect(fx.saves()).toBe(0);
     const status = object(await buildCompressionStatusTool(fx.deps).execute({}, context));
-    expect(status.output).toContain("Last unsuccessful compression attempt (user turn 10): rejected");
+    expect(status.output).toContain("Last unsuccessful compression attempt (request 10): rejected");
     expect(JSON.stringify(status)).not.toContain(sourceMarker);
   });
 

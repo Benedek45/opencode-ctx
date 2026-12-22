@@ -617,6 +617,8 @@ describe("real OpenCode control plane", () => {
       user(sessionID, "auto-u6", 7, "six"),
       user(sessionID, "auto-u7", 8, "seven"),
       toolAssistant(sessionID, "auto-a2", 9, "auto-call-2", originalOutput),
+      ...Array.from({ length: 19 }, (_, i) =>
+        toolAssistant(sessionID, `auto-step-${i}`, 10 + i, `auto-step-call-${i}`, `Later result ${i}`)),
     ];
     const first: MessagesTransformOutput = { messages: structuredClone(history) };
     await transform({}, first);

@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.0.4
+
+- Count provider requests for tool retention, tier age, cache reuse, hard-cap
+  protection, and nudge escalation. Lift retention defaults to request units,
+  keep the existing option names, and rebase old sidecars on first use.
+- Calibrate from each matching provider response, including responses within the same
+  user turn. Status and nudges stay on the user message, byte-identical through its loop.
+- Count tool definitions and OpenCode's own notices as fixed overhead. They used to
+  inflate the learned token ratio, so estimates were wrong after large compressions.
+  Existing sessions relearn their ratio once.
+- Drop outdated OpenCode notices (dates, tool catalogs, skill and MCP lists) inside
+  compressed ranges once a later compressed notice replaces them. Instruction diffs
+  and notices of unknown wording always stay.
+- Declare `effect` as an optional peer dependency. If the host does not provide it,
+  only restored images are affected; the context transform still runs.
+- Add self-monitoring: the plugin tells the user in the chat when its own behaviour
+  looks like a bug (changed messages, unused provider cache, wrong estimates, repeated
+  emergency cuts, missing archives, slow or unmanaged requests). `/ctx-health` shows
+  the full report; `monitor.notify` and `monitor.enabled` turn it off.
+- Protect the prompt cache of Claude and GPT models. They were treated as having no
+  cache worth keeping, so small cleanups could rewrite old messages on every request.
+- Keep the cold catalog's text independent of the learned token ratio. The catalog sits
+  at the start of the prompt, so a drifting ratio could invalidate the whole cache.
+
+- Send each summary once: committed `compress`/`compress_message` calls carry a
+  block pointer instead of the summary text, and rejected calls lose their text once
+  a later call succeeds. On a heavily compressed chat this removed about 170k tokens.
+- Leave out the reasoning of earlier turns that only made successful compress calls;
+  the blocks hold the result. The tool loop in progress keeps its reasoning.
+- Finished compress calls are no longer excluded from compression ranges, which had
+  split long chats into ranges too small to offer.
+- Removed the automatic remote context bridge (it only served the separate remote-worker plugin, which is discontinued).
+- Export inline images once as binary attachments, and restore them as real
+  image parts in imported context and when decompressing imported roots.
+- `compress_message` can replace selected images in place with reversible text
+  descriptions. Portable format v2 preserves these blocks; v1 remains readable.
+
 ## 1.0.3
 
 - Suggest the three largest compressible ranges instead of the first three in
@@ -49,7 +86,7 @@
   restore potentially hidden content (may invalidate prompt cache).
 - Archive original V2 part JSON so media and opaque payloads survive decompression
   after native host compaction. Missing legacy payloads now error explicitly.
-  Unsupported V2 portable/remote handoffs reject rather than omit attachments.
+  Unsupported V2 portable handoffs reject rather than omit attachments.
 - Create/tighten plugin-owned offload directories to 0700 and atomically publish
   exclusive 0600 files. Tighten existing log files to 0600 on append.
 - Clarify summary visibility, recovery limits and evaluation status; remove stale

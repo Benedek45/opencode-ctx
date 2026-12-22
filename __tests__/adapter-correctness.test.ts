@@ -100,23 +100,25 @@ describe("adapter correctness boundaries", () => {
     expect(result.droppedCount).toBe(0);
   });
 
-  it("protects recent user turns even when each turn contains several assistant messages", () => {
-    const state = createInitialState("hard-cap-user-turns");
+  it("caps a single long tool loop while protecting the latest user and last four requests", () => {
+    const state = createInitialState("hard-cap-requests");
     const config = resolveConfig(state.sessionId, {
       hardCap: 300,
       modelContextLimit: 10_000,
       recencyGuardTurns: 4,
     });
-    const messages: NeutralMessage[] = [];
-    for (let turn = 1; turn <= 8; turn++) {
-      messages.push({ id: `u${turn}`, role: "user", sessionId: state.sessionId, createdAt: turn * 10, parts: [{ type: "text", text: `user ${turn} ${"x".repeat(120)}` }] });
-      for (let step = 1; step <= 3; step++) {
-        messages.push({ id: `a${turn}-${step}`, role: "assistant", sessionId: state.sessionId, createdAt: turn * 10 + step, parts: [{ type: "text", text: `assistant ${"y".repeat(120)}` }] });
-      }
+    const messages: NeutralMessage[] = [
+      { id: "u1", role: "user", turn: 0, sessionId: state.sessionId, createdAt: 0, parts: [{ type: "text", text: "user request" }] },
+    ];
+    for (let turn = 1; turn <= 200; turn++) {
+      messages.push({ id: `a${turn}`, role: "assistant", turn, sessionId: state.sessionId, createdAt: turn,
+        parts: [{ type: "text", text: `assistant ${"y".repeat(120)}` }] });
     }
-    runHardCap(messages, 8, config, state, "/tmp", new CharTokenizer());
-    for (const recentUser of ["u5", "u6", "u7", "u8"]) {
-      expect(state.hardCapDroppedIds.has(recentUser)).toBe(false);
+    const result = runHardCap(messages, 200, config, state, "/tmp", new CharTokenizer());
+    expect(result.underCap).toBe(true);
+    expect(state.hardCapDroppedIds.has("a1")).toBe(true);
+    for (const protectedId of ["u1", "a197", "a198", "a199", "a200"]) {
+      expect(state.hardCapDroppedIds.has(protectedId)).toBe(false);
     }
   });
 

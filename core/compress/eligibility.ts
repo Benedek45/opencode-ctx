@@ -79,7 +79,7 @@ export function planCompressionCandidates(
     // Same preservation and block expansion as preflight, using a one-character
     // nonempty summary. This is only an estimate, never a promise of net savings.
     const blockIds = [...new Set(run.flatMap(message => message.parts.flatMap(part =>
-      part.type === "summary-block" ? [part.blockId] : [])))];
+      part.type === "summary-block" ? [part.blockId] : []).concat(message.imageBlockId ?? [])))];
     const preserved = preserveIncludedBlockSummaries(appendProtectedContent(run, "S", config), blockIds, state);
     if (!preserved.invalidBlockIds.length
       && Math.min(sourceTokens, validationSourceTokens) - tokenizer.countTokens(preserved.summary) >= (config.summarization.minNetSavingsTokens ?? 0)) {
@@ -109,12 +109,11 @@ export function planCompressionCandidates(
         && block.durableSourceRef && block.durableSummaryRef
         && state.activeByAnchorMessageId.get(block.anchorMessageId) === block.blockId
         : !message.isSummary && !message.id.startsWith("__summary_")
-          && !coveredSources.has(message.id)
+          && (!coveredSources.has(message.id) || (message.imageBlockId && sourceOwners.get(message.id) === 1))
           && !state.compressionIndex.get(message.id)?.replacedByBlockId)
       && message.parts.every(part => part.type !== "tool" || (
         (part.status === "completed" || part.status === "error")
-        && Boolean(part.callId) && calls.get(part.callId) === 1
-        && !/(?:^|[._/-])compress(?:_message)?$/.test(part.tool))));
+        && Boolean(part.callId) && calls.get(part.callId) === 1)));
     const recent = isRecent([message], config.compressionRecencyRequests, ages);
     if (!config.automation.modelCompression || !structural || recent) {
       flush();

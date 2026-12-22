@@ -3,6 +3,7 @@
 import { readFile, lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { cloneCoreState } from "../types/state.js";
+import { advanceTurnBasis } from "../adapters/opencode/request-clock.js";
 import { buildCompressionIndex } from "../core/compress/transaction.js";
 import { recordProjectionEdit } from "../core/projectionEdits.js";
 import { archiveCompressionSource, archiveCompressionSummary, loadCompressionSource, loadCompressionSummary, } from "../adapters/opencode/compression-archive.js";
@@ -47,7 +48,6 @@ export async function readUpstreamSidecar(sessionId, dataHome) {
 export function planUpstreamSessionImport(input) {
     const parsed = parseUpstreamState(input.upstreamState);
     const parsedById = new Map(parsed.blocks.map(block => [block.blockId, block]));
-    const turnsByMessageId = userTurnsByMessage(input.hostEntries);
     if (input.currentState.sessionId !== input.sessionId)
         throw new Error("upstream import: local state belongs to another session");
     const byId = new Map(input.hostEntries.map(entry => [entry.info.id, entry]));
@@ -56,7 +56,11 @@ export function planUpstreamSessionImport(input) {
     if (input.hostEntries.some(entry => entry.info.sessionID !== input.sessionId)) {
         throw new Error("upstream import: host history contains another session");
     }
-    const mappedBlocks = parsed.blocks.map(block => mapBlock(block, parsed.messageIndex, turnsByMessageId, input.tokenizer));
+    const nextState = cloneCoreState(input.currentState);
+    advanceTurnBasis(input.hostEntries.slice().sort((a, b) => a.info.time.created - b.info.time.created
+        || a.info.id.localeCompare(b.info.id)), nextState);
+    const turnsByMessageId = new Map(nextState.turnBasis?.messageTurns);
+    const mappedBlocks = parsed.blocks.map(block => mapBlock(block, parsed.messageIndex, turnsByMessageId.get(block.anchorMessageId) ?? nextState.currentTurn, input.tokenizer));
     const sourceEntriesByBlock = new Map();
     const missing = [];
     const incompleteSourceBlockIds = new Set();
@@ -81,7 +85,6 @@ export function planUpstreamSessionImport(input) {
     if (input.currentState.blockRegistry.size > 0 && !equivalent) {
         throw new Error("upstream import: our session already has a different compression graph");
     }
-    const nextState = cloneCoreState(input.currentState);
     if (!equivalent) {
         nextState.blockRegistry.clear();
         nextState.activeByAnchorMessageId.clear();
@@ -240,9 +243,8 @@ export async function importUpstreamSession(input) {
         throw error;
     }
 }
-function mapBlock(block, messageIndex, turnsByMessageId, tokenizer) {
+function mapBlock(block, messageIndex, createdAtTurn, tokenizer) {
     const blockId = `b${block.blockId}`;
-    const createdAtTurn = turnsByMessageId.get(block.anchorMessageId) ?? 0;
     const sourceTokens = block.effectiveMessageIds.reduce((sum, messageId) => sum + (messageIndex.get(messageId)?.tokenCount ?? 0), 0);
     const summaryTokens = Math.max(0, block.summaryTokens || tokenizer.countTokens(block.summary));
     const consumed = !block.active && block.parentBlockIds.length > 0 && !block.deactivatedByUser;
@@ -536,16 +538,6 @@ function validateGraph(blocks, messages, messageIndex) {
             }
         }
     }
-}
-function userTurnsByMessage(entries) {
-    const turnsByMessage = new Map();
-    let turns = 0;
-    for (const entry of entries.slice().sort((a, b) => a.info.time.created - b.info.time.created || a.info.id.localeCompare(b.info.id))) {
-        if (entry.info.role === "user")
-            turns++;
-        turnsByMessage.set(entry.info.id, turns);
-    }
-    return turnsByMessage;
 }
 function latestBlockId(blocks) {
     const latest = blocks.slice().sort((a, b) => b.createdAt - a.createdAt || b.blockId - a.blockId)[0];

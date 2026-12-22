@@ -120,7 +120,7 @@ dialog .acts{justify-content:flex-end}
       <label>Automatic pruning<select id="s-autoprune"><option value="">inherit</option><option value="true">on</option><option value="false">off</option></select></label>
       <label>Model-called compression<select id="s-model-compression"><option value="">inherit</option><option value="true">on</option><option value="false">off</option></select></label>
       <label>Profile<select id="s-profile"><option value="">inherit</option><option value="documents">documents</option><option value="code">code</option><option value="balanced">balanced</option></select></label>
-      <label>Recency guard turns<input id="s-recency" type="number" min="0" step="1" placeholder="inherit"></label>
+      <label>Recency guard (requests)<input id="s-recency" type="number" min="0" step="1" placeholder="inherit"></label>
       <label>Compression recency requests<input id="s-compression-recency" type="number" min="0" step="1" placeholder="inherit (3)"></label>
       <label>Hard cap<input id="s-hardcap" type="text" placeholder="inherit (e.g. 92% or 180000)"></label>
       <label>Clear at least<input id="s-clear" type="number" min="0" step="1" placeholder="inherit"></label>
@@ -131,10 +131,10 @@ dialog .acts{justify-content:flex-end}
       <label>Warm budget mode<select id="s-warm-budget-mode"><option value="">inherit</option><option value="advisory">advisory</option><option value="strict">strict</option></select></label>
       <label>Automatic age demotion<select id="s-age-demotion"><option value="">inherit</option><option value="true">on</option><option value="false">off</option></select></label>
       <label>Warm summary budget<input id="s-warm-budget" type="text" placeholder="inherit (tokens or %)"></label>
-      <label>Warm max age turns<input id="s-warm-age" type="number" min="0" step="1" placeholder="inherit"></label>
+      <label>Warm max age (requests)<input id="s-warm-age" type="number" min="0" step="1" placeholder="inherit"></label>
       <label>Cold catalog budget<input id="s-cold-catalog" type="text" placeholder="inherit (tokens or %)"></label>
       <label>Retrieval response cap<input id="s-retrieval-budget" type="text" placeholder="inherit (tokens or %)"></label>
-      <label>Legacy lease TTL turns<input id="s-retrieval-ttl" type="number" min="0" step="1" placeholder="inherit"></label>
+      <label>Legacy lease TTL (requests)<input id="s-retrieval-ttl" type="number" min="0" step="1" placeholder="inherit"></label>
     </div>
     <p class="hint">Automatic pruning off also disables the mechanical hard cap. Model compression off rejects compression tool calls and removes compression nudges.</p>
     <p class="hint">Cold summaries stay durably archived and searchable. Retrieving one promotes it persistently to WARM; the model or dashboard moves it back to COLD when its relevance ends.</p>

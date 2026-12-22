@@ -132,6 +132,8 @@ export declare class V2HostRuntime {
     private consume;
     /** Record one V2 event. Exposed for tests and for hosts that push events. */
     observe(event: V2EventLike, fromStream?: boolean): Promise<void>;
+    /** Parent of a subagent session; undefined for a chat the user opened. */
+    parentOf(sessionID: string): Promise<string | undefined>;
     private setStatus;
     status(sessionID: string): StatusType;
     /** Worker-only authority: an absent session is unknown, not inferred idle. */

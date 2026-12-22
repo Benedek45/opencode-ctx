@@ -18,7 +18,7 @@ import type { Logger } from "../../services/logger.js";
 import type { CoreState } from "../../types/state.js";
 import { CharTokenizer } from "../../services/tokenizer.js";
 import { WallClock } from "../../services/clock.js";
-import { createInitialState } from "../../types/state.js";
+import { createInitialState, INITIAL_REQUEST_REUSE } from "../../types/state.js";
 import { FilesystemContentStore } from "./content-store.js";
 import { buildCompressionIndex } from "../../core/compress/transaction.js";
 import { contentHash } from "../../services/contentStore.js";
@@ -288,6 +288,33 @@ function serializeState(state: CoreState): SerializedState {
 
 function deserializeState(raw: SerializedState): CoreState {
   try {
+    if (raw.turnClock !== undefined && raw.turnClock !== "request") throw new Error("invalid turn clock");
+    if (raw.turnClock === "request") {
+      const basis = raw.turnBasis;
+      const isStamp = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value)
+        && value >= 0 && value <= raw.currentTurn;
+      const isId = (value: unknown) => typeof value === "string" && value.length > 0;
+      if (!isStamp(raw.currentTurn) || (basis !== undefined && (!basis
+        || !Array.isArray(basis.messageTurns) || basis.messageTurns.some(pair =>
+          !Array.isArray(pair) || pair.length !== 2 || !isId(pair[0]) || !isStamp(pair[1]))
+        || (basis.latestAssistantId !== undefined && !isId(basis.latestAssistantId))
+        || (basis.pendingAssistantId !== undefined && !isId(basis.pendingAssistantId))))) {
+        throw new Error("invalid request basis");
+      }
+      const delivery = raw.contextTokenMetrics?.lastDeliveredRequest;
+      const pending = raw.contextTokenMetrics?.pendingCalibration;
+      const deferred = raw.contextTokenMetrics?.deferredCalibration;
+      const isCount = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0;
+      if ((delivery !== undefined && (!delivery || !isId(delivery.id)
+        || (delivery.previousTokens !== undefined && !isCount(delivery.previousTokens))))
+        || (pending !== undefined && (!pending || !isId(pending.modelKey) || !isId(pending.requestMessageId)
+          || !isCount(pending.baseEstimatedTokens)
+          || (pending.responseMessageId !== undefined && !isId(pending.responseMessageId))))
+        || (deferred !== undefined && (!Array.isArray(deferred) || deferred.length > 16 || deferred.some(sample =>
+          !sample || !isId(sample.responseMessageId) || !isCount(sample.baseEstimatedTokens))))) {
+        throw new Error("invalid request accounting");
+      }
+    }
     if (raw.importedContext !== undefined) {
       const seed = raw.importedContext;
       if (!seed || seed.version !== 1 || typeof seed.seedRef !== "string" || !seed.seedRef
@@ -331,7 +358,7 @@ function deserializeState(raw: SerializedState): CoreState {
       // Backward-compat fallbacks: sessions persisted before these fields
       // existed won't have them in their JSON sidecar.
       nudgeEscalation: raw.nudgeEscalation ?? { ignoredStreak: 0, compressRunsAtLastCheck: 0 },
-      eTurnsEstimate: raw.eTurnsEstimate ?? 5,
+      eTurnsEstimate: raw.eTurnsEstimate ?? INITIAL_REQUEST_REUSE,
       // Older state used 0 as both "none" and a real turn-zero event. Treat a
       // positive persisted turn as observed; new state records the distinction.
       hasRecordedCacheBust: raw.hasRecordedCacheBust ?? (raw.lastCacheBustTurn ?? 0) > 0,

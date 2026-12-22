@@ -8,22 +8,10 @@ export declare const CACHE_MODEL_OPENAI: CacheModel;
 /**
  * Default tool class configurations.
  *
- * Retention windows are calibrated in USER-TURN units (each complete
- * user-message → assistant-response exchange counts as one turn). This makes
- * "keep for N turns" mean "N conversational back-and-forths" regardless of how
- * many tool calls a single turn spawns.  Previously windows were in
- * MESSAGE-ARRAY-INDEX units, which made retention vary widely between tool-heavy
- * and chat-only sessions using the same numeric values.
- *
- * Calibration rationale (user turns):
- *   read/webfetch/websearch : 5 — file contents are typically referenced for a
- *                                  few exchanges before becoming stale; 5 gives
- *                                  comfortable headroom without burning context.
- *   glob/list/grep          : 2 — directory listings / search results go stale
- *                                  fast (files change, focus shifts).
- *   bash/stateful tools     : 5 — command outputs are relevant for the current
- *                                  debugging thread; 5 turns is a good balance
- *                                  between context and token budget.
+ * The measurements from twelve large sessions showed median user turns of
+ * 4–12 provider requests, with a much longer tail. Keep 20 requests for
+ * source inspection and debugging, and 8 for quickly stale search/listings.
+ * Do not scale linearly by the mean: that would preserve too much of long loops.
  */
 export declare const DEFAULT_TOOL_CLASSES: Record<string, ToolClassConfig>;
 /**

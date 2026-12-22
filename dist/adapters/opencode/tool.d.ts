@@ -26,8 +26,9 @@ interface MessageCompressionArgs extends TierSelectionArgs {
     content?: Array<{
         messageId: string;
         topic?: string;
-        summary: string;
+        summary?: string;
         rewriteBlockIds?: string[];
+        images?: CompressionRequest["images"];
     }>;
 }
 export type CompressionOutcome = "committed" | "rejected" | "failed" | "unavailable";
@@ -38,9 +39,13 @@ export declare function projectedCompressionMessages(entries: HostMessageEntry[]
     role: import("../../index.js").MessageRole;
     sessionId: string;
     createdAt: number;
+    turn?: number;
     isSummary?: boolean;
     isIgnored?: boolean;
     isManualReplacement?: boolean;
+    isInFlight?: boolean;
+    imageBlockId?: string;
+    imageRefTag?: string;
     parts: import("../../index.js").NeutralPart[];
     tokens?: import("../../index.js").TokenUsage;
 }[];
@@ -156,6 +161,25 @@ export declare function buildCompressMessageTool(deps: CompressToolDeps): {
                     summary: {
                         type: string;
                         description: string;
+                    };
+                    images: {
+                        type: string;
+                        minItems: number;
+                        description: string;
+                        items: {
+                            type: string;
+                            properties: {
+                                index: {
+                                    type: string;
+                                    minimum: number;
+                                };
+                                description: {
+                                    type: string;
+                                    minLength: number;
+                                };
+                            };
+                            required: string[];
+                        };
                     };
                     rewriteBlockIds: {
                         type: string;

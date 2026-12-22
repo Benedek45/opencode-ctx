@@ -19,10 +19,10 @@ import { runTagging } from "../core/tagging.js";
 import { runFinalize } from "../core/finalize.js";
 import { applyDecisions } from "../core/applyDecisions.js";
 import { applyManualOverrides } from "../core/manualOverrides.js";
-import { buildCompressionIndex } from "../core/compress/transaction.js";
+import { applyCompressionBatch, buildCompressionIndex } from "../core/compress/transaction.js";
 import { deactivateCompressionBlock } from "../core/compress/reversible.js";
 import { estimateContextTokens } from "../core/tokens.js";
-import { contextToHost, sessionHistoryToHost } from "../adapters/opencode-v2/map.js";
+import { contextFromHost, contextToHost, normalizeV2HandoffPart, sessionHistoryToHost } from "../adapters/opencode-v2/map.js";
 
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
@@ -70,6 +70,90 @@ async function destination(bundle: Awaited<ReturnType<typeof fixture>>["bundle"]
 }
 
 describe("durable context handoff", () => {
+  it("round-trips V2 prompt files, tool attachments and media parts with one binary blob and no bytes in text", async () => {
+    const data = "iVBORw0KGgo=";
+    const state = createInitialState("source");
+    const store = new InMemoryContentStore();
+    const native = sessionHistoryToHost([
+      { type: "user", id: "native", time: { created: 1 }, text: "prompt caption", files: [{ mime: "image/png", data, name: "prompt.png" }] },
+      { type: "assistant", id: "assistant", time: { created: 2, completed: 3 }, content: [{ type: "tool", id: "call", name: "fixture",
+        state: { status: "completed", input: {}, content: [{ type: "text", text: "tool caption" },
+          { type: "file", mime: "image/png", uri: `data:image/png;base64,${data}`, name: "tool.png" }] } }] },
+    ], "source");
+    const mapped = contextToHost([{ id: "media", role: "user", content: [
+      { type: "media", filename: "media.png", media: { source: { type: "base64", mediaType: "image/png", data } } },
+    ] }], { sessionID: "source" });
+    const entries = [...native, ...mapped.entries];
+    const resourceReader = { read: async () => { throw new Error("inline images must not read the filesystem"); } };
+    const bundle = await collectHandoff({ state, projectedEntries: entries }, store, resourceReader);
+    expect(bundle.version).toBe(1);
+    const images = Object.values(bundle.payload.records).flatMap(record => record.parts).filter(part => part.type === "attachment");
+    expect(images.map(part => part.name)).toEqual(["prompt.png", "tool.png", "media.png"]);
+    expect(new Set(images.map(part => part.blobId)).size).toBe(1);
+    expect(Object.values(bundle.payload.blobs).filter(blob => blob.encoding === "base64")).toHaveLength(1);
+    expect(Object.values(bundle.payload.blobs).filter(blob => blob.encoding === "utf8").every(blob => !blob.data.includes(data))).toBe(true);
+
+    const dest = await destination(decodeBundle(encodeBundle(bundle.payload)));
+    const imported = await importHandoff(dest.input);
+    const output = contextFromHost(imported.projectedEntries, contextToHost([], { sessionID: "destination" }));
+    expect(output.flatMap(message => message.content).filter(part => part.type === "media").map(part => part.filename))
+      .toEqual(["prompt.png", "tool.png", "media.png"]);
+    expect(JSON.stringify(output.flatMap(message => message.content).filter(part => part.type === "text"))).not.toContain(data);
+    expect(text(imported.projectedEntries)).toContain("tool caption");
+
+    const reexport = await collectHandoff({ state: imported.state, projectedEntries: imported.projectedEntries,
+      importedSeed: imported.seed }, dest.store, resourceReader);
+    expect(reexport.payload).toEqual(bundle.payload);
+  });
+
+  it("exports an active image-description root and restores its original media after import", async () => {
+    const state = createInitialState("source");
+    const store = new InMemoryContentStore();
+    const source = entry("source-message", "Original caption");
+    const url = "data:image/png;base64,iVBORw0K";
+    source.parts.push({ type: "file", id: "image", messageID: source.info.id, sessionID: "source", mime: "image/png", filename: "plot.png", url });
+    const applied = applyCompressionBatch({
+      state, config: { ...config(state), compressionRecencyRequests: 0 }, tokenizer, nowMs: 1, messages: toNeutral([source]),
+      requests: [{ mode: "message", topic: "Plot", messageRef: source.info.id, images: [{ index: 1, description: "An upward slope." }] }],
+    });
+    if (!applied.ok) throw new Error(JSON.stringify(applied.errors));
+    const block = applied.state.blockRegistry.get("b1")!;
+    block.durableSourceRef = (await archiveCompressionSource(store, "source", "b1", "Plot", [source.info.id], [source])).record.id;
+    block.durableSummaryRef = (await archiveCompressionSummary(store, "source", "b1", "Plot", block.summaryText)).record.id;
+    const bundle = await collectHandoff({ state: applied.state, projectedEntries: project([source], applied.state) }, store, {
+      read: async () => { throw new Error("inline images must not read the filesystem"); },
+    });
+    expect(bundle.version).toBe(2);
+    expect(bundle.payload.sequence).toEqual([{ type: "root", rootId: bundle.payload.roots[0].id }]);
+    const dest = await destination(decodeBundle(encodeBundle(bundle.payload)));
+    const imported = await importHandoff(dest.input);
+    expect(text(imported.projectedEntries)).toContain("[Image 1 description] An upward slope.");
+    expect(text(imported.projectedEntries)).toContain("Original caption");
+    expect(imported.projectedEntries.flatMap(message => message.parts).some(part => part.type === "file")).toBe(false);
+    const restored = project(imported.seed.entries, deactivateCompressionBlock(imported.state, "b1")!.state);
+    expect(restored.flatMap(message => message.parts).find(part => part.type === "file")).toMatchObject({ url });
+  });
+
+  it("extracts inline tool files from legacy archived V2 result payloads", async () => {
+    const url = "data:image/png;base64,iVBORw0K";
+    const state = createInitialState("source");
+    const source = entry("legacy", "original");
+    source.parts.push({
+      id: "legacy-tool", sessionID: "source", messageID: "legacy", type: "tool", tool: "fixture", callID: "call",
+      state: { status: "completed", input: {}, output: `caption\n[file plot.png image/png ${url}]`, title: "fixture", time: { start: 0, end: 1 } },
+      ctxV2: { version: 1, payload: {
+        output: `caption\n[file plot.png image/png ${url}]`,
+        result: { type: "tool-result", result: { type: "content", value: [{ type: "text", text: "caption" },
+          { type: "file", mime: "image/png", name: "plot.png", uri: url }] } },
+      } },
+    });
+    const bundle = await collectHandoff({ state, projectedEntries: [source], normalizePart: normalizeV2HandoffPart }, new InMemoryContentStore(), {
+      read: async () => { throw new Error("inline images must not read the filesystem"); },
+    });
+    expect(Object.values(bundle.payload.records)[0].parts.find(part => part.type === "attachment")).toMatchObject({ name: "plot.png" });
+    expect(Object.values(bundle.payload.blobs).filter(blob => blob.encoding === "utf8").every(blob => !blob.data.includes(url))).toBe(true);
+  });
+
   it("rejects V2 media/opaque and native prompt files rather than exporting incomplete context", async () => {
     const state = createInitialState("source");
     const media = contextToHost([{ id: "media", role: "user", content: [{ type: "text", text: "image" }, { type: "media", data: "YQ==" }] }], { sessionID: "source" }).entries;
@@ -193,7 +277,10 @@ describe("durable context handoff", () => {
     expect(rendered).toContain("ORIGINAL COMMAND");
     expect(rendered).not.toContain(outer);
     expect(rendered).not.toContain(inner);
-    expect(first.projectedEntries.flatMap(item => item.parts).every(part => part.type === "text")).toBe(true);
+    expect(first.projectedEntries.flatMap(item => item.parts).filter(part => part.type === "file")).toMatchObject([
+      { filename: "image.png", mime: "image/png", url: "data:image/png;base64,iVBORw0K" },
+    ]);
+    expect(rendered).not.toContain("iVBORw0K");
     const files = await readdir(join(dest.root, "ctx-import-resources"), { recursive: true });
     const payloads: string[] = [];
     for (const file of files) try { payloads.push(await readFile(join(dest.root, "ctx-import-resources", file), "utf8")); } catch { /* directory */ }

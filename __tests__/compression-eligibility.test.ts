@@ -106,12 +106,22 @@ describe("pure compression candidate eligibility", () => {
       { ...message("no-ref"), ref: undefined }, message("old3"),
       { ...message("manual"), isManualReplacement: true }, message("old4"),
       tool("pending", { status: "pending" }), message("old5"), tool("running", { status: "running" }),
-      message("old6"), tool("compress", { tool: "compress" }), message("old7"),
+      message("old6"), { ...message("ignored-split"), isIgnored: true }, message("old7"),
       { ...message("ignored"), isIgnored: true }, message("old8")];
     const report = verify(input);
     expect(report.candidates.map(c => c.messageIds)).toEqual([["old"], ["old2"], ["old3"]]);
     expect(report.eligibleTokens).toBe(8 * 400);
     expect(report.candidates).toHaveLength(3);
+  });
+
+  it("treats finished compress calls like other messages, but not running ones", () => {
+    const input = setup(0);
+    const committed = { tool: "compress", input: { topic: "T", content: [{ startId: "x", endId: "y", summary: "S" }] },
+      output: "Compressed 1 target(s) into block(s): b7. Topic: T" };
+    input.messages = [message("old1"), tool("done", committed), message("old2"),
+      tool("live", { ...committed, status: "running", output: undefined }), message("old3")];
+    const report = verify(input);
+    expect(report.candidates.map(c => c.messageIds)).toEqual([["old1", "done", "old2"], ["old3"]]);
   });
 
   it("offers the largest ranges first and reports how many more exist", () => {

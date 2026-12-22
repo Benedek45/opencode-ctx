@@ -153,6 +153,11 @@ export function activateCompressionBlock(state: CoreState, blockId: string): Com
     for (const [anchor, activeId] of next.activeByAnchorMessageId) if (activeId === childId) next.activeByAnchorMessageId.delete(anchor);
     pending.push(...(child.includedBlockIds ?? []));
   }
+  const sourceIds = new Set(block.effectiveMessageIds ?? block.sourceMessageIds);
+  if ([...next.blockRegistry.values()].some(other => other.blockId !== blockId
+    && (block.imageDescriptions || other.imageDescriptions)
+    && other.active && !other.consumed
+    && (other.effectiveMessageIds ?? other.sourceMessageIds).some(id => sourceIds.has(id)))) return null;
   next.compressionIndex = buildCompressionIndex(next);
   return { state: next, blockId };
 }

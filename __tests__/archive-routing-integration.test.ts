@@ -98,7 +98,7 @@ describe("OpenCode content archive integration", () => {
       user("u1", sessionId, "Read the file"),
       assistantWithTool("a1", sessionId, "call-1", originalOutput),
     ];
-    for (let i = 2; i <= 14; i++) entries.push(user(`u${i}`, sessionId, `Later turn ${i}`));
+    for (let i = 2; i <= 21; i++) entries.push(assistantWithTool(`a${i}`, sessionId, `call-${i}`, `Later step ${i}`));
 
     const hooks = await CtxPlugin({}, {
       ctx: {

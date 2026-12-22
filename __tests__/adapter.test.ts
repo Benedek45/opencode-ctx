@@ -315,13 +315,27 @@ describe("opencode adapter: buildCoreConfig", () => {
       expect(config.toolClasses.grep.retentionTurns).toBe(model === "gpt-6-astra" ? 7 : 5);
       expect(config.toolClasses.glob.retentionTurns).toBe(5);
       expect(config.toolClasses.list.retentionTurns).toBe(5);
-      expect(config.toolClasses.bash.retentionTurns).toBe(5);
+      expect(config.toolClasses.bash.retentionTurns).toBe(20);
     }
     const runtime = { toolClasses: { read: { stateless: true, retentionTurns: 0 } } };
     expect(buildCoreConfig("retention", options, 200_000, "openai", "gpt-6-astra", runtime).toolClasses.read.retentionTurns).toBe(0);
     expect(() => buildCoreConfig("invalid", {
       toolClasses: { read: { stateless: true, retentionTurns: -1 } },
     }, 200_000, "openai", "gpt-6-astra")).toThrow();
+  });
+
+  it("protects the prompt cache of Claude and GPT models, also behind a gateway", () => {
+    const cacheOf = (provider: string, model: string, options = {}) =>
+      buildCoreConfig("cache", options, 200_000, provider, model).cacheModel;
+    expect(cacheOf("anthropic", "claude-opus-5-5")).toMatchObject({ R: 10, effectiveTtlSeconds: 300 });
+    expect(cacheOf("openrouter", "anthropic/claude-opus-5-5").R).toBe(10);
+    expect(cacheOf("openai", "gpt-6.2-sol")).toMatchObject({ R: 5, effectiveTtlSeconds: 600 });
+    expect(cacheOf("openrouter", "openai/gpt-6.2-sol").R).toBe(5);
+    expect(cacheOf("opencode-go", "glm-5.3").R).toBe(50);
+    expect(cacheOf("unknown", "model").R).toBe(1);
+    expect(cacheOf("anthropic", "claude-opus-5-5", {
+      providers: { anthropic: { cacheModel: { R: 3 } } },
+    }).R).toBe(3);
   });
 
   it("applies provider/model cachePrune overrides", () => {
@@ -541,11 +555,9 @@ describe("opencode adapter: toNeutral + applyNeutral symmetry", () => {
 
 // ── Fix #3: Turn semantics ────────────────────────────────────────────────────
 // toNeutral now assigns `turn = number of user messages seen so far` instead of
-// the flat message-array index. This makes retention windows ("keep for N turns")
-// mean N conversational back-and-forths regardless of how many tool calls a
-// single turn spawns. currentTurn in the adapter is also set to user-message count.
+// the raw provider-response sequence. Tool calls in one response share a stamp.
 
-describe("opencode adapter: user-turn-count turn semantics", () => {
+describe("opencode adapter: provider request clock", () => {
   it("shares raw turns with projected/recovery subsets without advancing lifecycle clocks", () => {
     const state = createInitialState("sess-1");
     const users = Array.from({ length: 10 }, (_, i) => makeUserEntry(`u${i + 1}`, "sess-1", "continue"));
@@ -553,64 +565,68 @@ describe("opencode adapter: user-turn-count turn semantics", () => {
     const fresh = makeAssistantEntry("fresh", "sess-1", "fresh", "fresh-call", "fresh output");
     const entries = [...users.slice(0, 2), old, ...users.slice(2), fresh];
     advanceTurnBasis(entries, state);
-    expect(state.currentTurn).toBe(10);
+    expect(state.currentTurn).toBe(2);
     const toolTurns = (view: HostMessageEntry[]) => toNeutral(view, state)
       .flatMap(message => message.parts.filter(p => p.type === "tool").map(p => p.turn));
-    expect(toolTurns(entries)).toEqual([2, 10]);
-    expect(toolTurns([old, fresh])).toEqual([2, 10]);
+    expect(toolTurns(entries)).toEqual([1, 2]);
+    expect(toolTurns([old, fresh])).toEqual([1, 2]);
     const recovered = makeAssistantEntry("recovered", "sess-1", "recovered", "recovered-call", "exact source");
     if (recovered.info.role !== "assistant") throw new Error("fixture role");
     recovered.info.parentID = "u2";
-    expect(toolTurns([recovered])).toEqual([2]);
+    expect(toolTurns([recovered])).toEqual([2]); // Parent user age does not prove a recovered response's age.
     recovered.info.parentID = "unavailable";
-    expect(toolTurns([recovered])).toEqual([10]);
+    expect(toolTurns([recovered])).toEqual([2]);
 
-    state.temporaryRetrievals.set("b1", { blockId: "b1", mode: "summary", activatedAtTurn: 10, expiresAtTurn: 12, tokenCost: 1 });
-    state.lastMaskingPassTurn = 9;
-    recordCacheBust(state, 8);
+    state.temporaryRetrievals.set("b1", { blockId: "b1", mode: "summary", activatedAtTurn: 2, expiresAtTurn: 4, tokenCost: 1 });
+    state.lastMaskingPassTurn = 1;
+    recordCacheBust(state, 1);
     const before = cloneCoreState(state);
     toolTurns([fresh]);
     expect(state).toEqual(before); // Tools/dashboard mapping is strictly read-only.
     const cloned = cloneCoreState(state);
     cloned.turnBasis!.messageTurns[0][1] = 999;
-    expect(state.turnBasis!.messageTurns[0][1]).toBe(1);
+    expect(state.turnBasis!.messageTurns[0][1]).toBe(0);
 
     advanceTurnBasis([users[9], fresh], state);
-    expect(state.currentTurn).toBe(10);
+    expect(state.currentTurn).toBe(2);
     expect(expireTemporaryRetrievals(state, state.currentTurn)).toHaveLength(0);
     const nextUsers = [makeUserEntry("u11", "sess-1", "next"), makeUserEntry("u12", "sess-1", "next again")];
     advanceTurnBasis([users[9], fresh, ...nextUsers], state);
-    expect(state.currentTurn).toBe(12); // Two visible new turns, not one request.
+    expect(state.currentTurn).toBe(2); // User messages do not tick the clock.
+    const newResponses = ["a3", "a4"].map(id => makeAssistantEntry(id, "sess-1", "answer", id, "output"));
+    advanceTurnBasis([users[9], fresh, ...nextUsers, ...newResponses], state);
+    expect(state.currentTurn).toBe(4);
     expect(expireTemporaryRetrievals(state, state.currentTurn)).toHaveLength(1);
-    expect(state.lastMaskingPassTurn).toBe(9);
-    expect(state.lastCacheBustTurn).toBe(8);
+    expect(state.lastMaskingPassTurn).toBe(1);
+    expect(state.lastCacheBustTurn).toBe(1);
     recordCacheBust(state, state.currentTurn);
-    expect(state.eTurnsEstimate).toBeCloseTo(4.7, 8);
+    expect(state.eTurnsEstimate).toBeCloseTo(14.9, 8);
   });
 
-  it("excludes synthetic users and retains the latest anchor across partial and empty feeds", () => {
+  it("excludes synthetic messages and retains the latest assistant across partial and empty feeds", () => {
     const state = createInitialState("sess-1");
     const first = makeUserEntry("u1", "sess-1", "first");
-    const latest = makeUserEntry("u2", "sess-1", "latest");
+    const latest = makeAssistantEntry("a1", "sess-1", "latest", "a1", "output");
     const summaries = ["__summary_b1", "__summary_catalog", "__manual_insert"].map(id => makeUserEntry(id, "sess-1", "synthetic"));
     const compression = makeUserEntry("compression", "sess-1", "compress");
     if (compression.info.role !== "user") throw new Error("fixture role");
     compression.info.agent = "ctx-compress";
     advanceTurnBasis([first, latest, ...summaries, compression], state);
-    expect(state.currentTurn).toBe(2);
+    expect(state.currentTurn).toBe(1);
     advanceTurnBasis([first], state); // Known older partial feed is not a new turn.
-    expect(state.currentTurn).toBe(2);
-    expect(state.turnBasis!.latestUserId).toBe("u2");
+    expect(state.currentTurn).toBe(1);
+    expect(state.turnBasis!.latestAssistantId).toBe("a1");
     advanceTurnBasis([], state);
-    expect(state.turnBasis!.messageTurns).toEqual([["u2", 2]]);
+    expect(state.turnBasis!.messageTurns).toEqual([["a1", 1]]);
     advanceTurnBasis([latest], state);
+    expect(state.currentTurn).toBe(1);
+    const disjoint = ["a2", "a3"].map(id => makeAssistantEntry(id, "sess-1", "disjoint", id, "output"));
+    advanceTurnBasis(disjoint, state);
     expect(state.currentTurn).toBe(2);
-    advanceTurnBasis([makeUserEntry("disjoint", "sess-1", "new tail")], state);
-    expect(state.currentTurn).toBe(3);
-    expect(state.turnBasis!.messageTurns).toEqual([["disjoint", 3]]);
+    expect(state.turnBasis!.messageTurns).toEqual([["a2", 2], ["a3", 2]]);
   });
 
-  it("tool parts in the first assistant get turn=1 (after 1 user message)", () => {
+  it("tool parts in the first assistant get turn=1", () => {
     const entries: HostMessageEntry[] = [
       makeUserEntry("u1", "sess-1", "question"),
       makeAssistantEntry("a1", "sess-1", "answer", "call-1", "output"),
@@ -620,21 +636,20 @@ describe("opencode adapter: user-turn-count turn semantics", () => {
     const toolPart = neutral[1].parts.find(p => p.type === "tool");
     expect(toolPart?.type).toBe("tool");
     if (toolPart?.type === "tool") {
-      expect(toolPart.turn).toBe(1); // 1 user message seen before this assistant
+      expect(toolPart.turn).toBe(1);
     }
   });
 
-  it("tool parts in the second assistant get turn=2 (after 2 user messages)", () => {
+  it("tool parts in the second assistant get turn=2 within the same user turn", () => {
     const entries: HostMessageEntry[] = [
       makeUserEntry("u1", "sess-1", "q1"),
       makeAssistantEntry("a1", "sess-1", "a1", "call-1", "out1"),
-      makeUserEntry("u2", "sess-1", "q2"),
       makeAssistantEntry("a2", "sess-1", "a2", "call-2", "out2"),
     ];
 
     const neutral = toNeutral(entries);
     const tp1 = neutral[1].parts.find(p => p.type === "tool");
-    const tp2 = neutral[3].parts.find(p => p.type === "tool");
+    const tp2 = neutral[2].parts.find(p => p.type === "tool");
 
     expect(tp1?.type === "tool" && tp1.turn).toBe(1);
     expect(tp2?.type === "tool" && tp2.turn).toBe(2);
@@ -675,7 +690,7 @@ describe("opencode adapter: user-turn-count turn semantics", () => {
     const neutral = toNeutral(entries);
     const toolParts = neutral[1].parts.filter(p => p.type === "tool");
     expect(toolParts).toHaveLength(2);
-    // Both tools in the same assistant should have the same user-turn count
+    // Both tools in the same assistant share the request coordinate.
     expect(toolParts[0].type === "tool" && toolParts[0].turn).toBe(1);
     expect(toolParts[1].type === "tool" && toolParts[1].turn).toBe(1);
   });

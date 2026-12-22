@@ -62,7 +62,7 @@ describe("cascade ordering", () => {
   it("dedup runs before staleError (dedup placeholder is not re-processed by staleError)", () => {
     const state = makeState();
     const config = makeConfig();
-    const turn = 20;
+    const turn = 30;
 
     // Two identical completed tool calls
     const msg1 = makeToolMessage("read", { path: "/foo" }, "content of foo", 1);
@@ -154,6 +154,7 @@ describe("recency guard off-by-one", () => {
     const state = makeState();
     const config = makeConfig({
       recencyGuardTurns: 10,
+      toolClasses: { ...buildDefaultConfig("test").toolClasses, read: { stateless: true, retentionTurns: 10 } },
       clearAtLeast: 0,
       minRepruneInterval: 0,
       nudges: { ...buildDefaultConfig("test").nudges, maskTriggerThreshold: 0 },
@@ -201,7 +202,7 @@ describe("offload pointer", () => {
       nudges: { ...buildDefaultConfig("test").nudges, maskTriggerThreshold: 0 },
       profile: "documents",
     });
-    const currentTurn = 20;
+    const currentTurn = 21;
     const output = makeLargeOutput(5000);
     const msg = makeToolMessage("read", { path: "/big.txt" }, output, 1);
 
@@ -489,7 +490,7 @@ describe("minRepruneInterval", () => {
       nudges: { ...buildDefaultConfig("test").nudges, maskTriggerThreshold: 0 },
       profile: "code",
     });
-    const currentTurn = 20; // 20 - 15 = 5 >= 3
+    const currentTurn = 21; // Both retention and the explicit reprune interval have elapsed.
 
     const msg = makeToolMessage("read", { path: "/f" }, makeLargeOutput(5000), 1);
     const result = runObservationMask([msg], currentTurn, config, state, "/ws");
@@ -535,7 +536,7 @@ describe("profile-driven eligibility", () => {
       profile: "documents",
     });
     const msg = makeToolMessage("read", { path: "/f" }, makeLargeOutput(5000), 1);
-    const result = runObservationMask([msg], 20, config, state, "/ws");
+    const result = runObservationMask([msg], 21, config, state, "/ws");
     expect(result.offloadedCount).toBeGreaterThan(0);
   });
 
@@ -549,7 +550,7 @@ describe("profile-driven eligibility", () => {
       profile: "code",
     });
     const msg = makeToolMessage("read", { path: "/f" }, makeLargeOutput(5000), 1);
-    const result = runObservationMask([msg], 20, config, state, "/ws");
+    const result = runObservationMask([msg], 21, config, state, "/ws");
     const part = result.messages[0].parts[0] as ToolPart;
     expect(part.output).toBe(PLACEHOLDER_PLAIN_MASK);
   });
@@ -582,11 +583,11 @@ describe("monotonic masking", () => {
     const msg = makeToolMessage("read", { path: "/f" }, makeLargeOutput(5000), 1);
 
     // First pass
-    const r1 = runObservationMask([msg], 20, config, state, "/ws");
+    const r1 = runObservationMask([msg], 21, config, state, "/ws");
     expect(r1.maskedCount).toBeGreaterThan(0);
 
     // Second pass: already masked, should not re-mask
-    const r2 = runObservationMask(r1.messages, 21, config, state, "/ws");
+    const r2 = runObservationMask(r1.messages, 22, config, state, "/ws");
     expect(r2.maskedCount).toBe(0);
   });
 });
@@ -705,7 +706,7 @@ describe("stateful mask", () => {
         turn: 1,
       }],
     };
-    const result = runObservationMask([msg], 20, config, state, "/ws");
+    const result = runObservationMask([msg], 21, config, state, "/ws");
     const part = result.messages[0].parts[0] as ToolPart;
     expect(part.output).toContain("condensed to save context");
     expect(part.output).toContain("Exit code:");
@@ -727,7 +728,7 @@ describe("stateless offload", () => {
       profile: "documents",
     });
     const msg = makeToolMessage("webfetch", { url: "https://example.com" }, makeLargeOutput(5000), 1);
-    const result = runObservationMask([msg], 20, config, state, "/ws");
+    const result = runObservationMask([msg], 21, config, state, "/ws");
     expect(result.offloadedCount).toBeGreaterThan(0);
     expect(result.offloadRequests.length).toBeGreaterThan(0);
   });
@@ -740,12 +741,11 @@ describe("tiered recency", () => {
 
   it("glob tool has shorter retention than read tool", () => {
     const config = makeConfig();
-    // glob: retentionTurns=2, read: retentionTurns=5 (user-turn units)
-    expect(config.toolClasses["glob"].retentionTurns).toBe(2);
-    expect(config.toolClasses["read"].retentionTurns).toBe(5);
+    expect(config.toolClasses["glob"].retentionTurns).toBe(8);
+    expect(config.toolClasses["read"].retentionTurns).toBe(20);
   });
 
-  it("glob output is eligible for masking after 3 turns", () => {
+  it("glob output is eligible for masking after 8 requests", () => {
     const state = makeState();
     const config = makeConfig({
       clearAtLeast: 0,
@@ -753,14 +753,14 @@ describe("tiered recency", () => {
       nudges: { ...buildDefaultConfig("test").nudges, maskTriggerThreshold: 0 },
       profile: "code",
     });
-    const currentTurn = 10;
-    // glob at turn 6: age = 4, retentionTurns = 3, 4 >= 3 → eligible
+    const currentTurn = 14;
+    // glob at request 6: age = 8, so it is eligible.
     const msg = makeToolMessage("glob", { pattern: "**/*.ts" }, makeLargeOutput(3000), 6);
     const result = runObservationMask([msg], currentTurn, config, state, "/ws");
     expect(result.maskedCount + result.offloadedCount).toBeGreaterThan(0);
   });
 
-  it("read output is NOT eligible after 3 turns (retentionTurns=10)", () => {
+  it("read output is not eligible after 3 requests", () => {
     const state = makeState();
     const config = makeConfig({
       clearAtLeast: 0,
@@ -917,7 +917,7 @@ describe("dedup keeps last occurrence", () => {
   it("dedup keeps the last occurrence and removes earlier ones", () => {
     const state = makeState();
     const config = makeConfig();
-    const turn = 20;
+    const turn = 30;
 
     const msg1 = makeToolMessage("read", { path: "/same" }, "output A", 1);
     const msg2 = makeToolMessage("read", { path: "/same" }, "output A", 2);
@@ -940,7 +940,7 @@ describe("staleError", () => {
   it("keeps error output but replaces input with placeholder", () => {
     const state = makeState();
     const config = makeConfig();
-    const currentTurn = 10;
+    const currentTurn = 11;
 
     const msg = makeErrorToolMessage("bash", "rm -rf /important", "Error: permission denied", 1);
     const result = runStaleError([msg], currentTurn, config, state);
@@ -1046,7 +1046,7 @@ describe("near-duplicate dedup (SimHash)", () => {
   it("collapses a near-identical re-read of the same stateless tool, keeping the most recent", () => {
     const state = makeState();
     const config = makeConfig();
-    const turn = 20;
+    const turn = 30;
 
     const base = makeParagraph(40); // ~3400 chars, well above the min-size gate
     const nearIdentical = makeParagraph(40, "\none extra trailing line with a minor addition at the end");
@@ -1133,7 +1133,7 @@ describe("near-duplicate dedup (SimHash)", () => {
   it("estimateNearDupeSavings is a pure read: does not mutate state.nearDupeDecisions", () => {
     const state = makeState();
     const config = makeConfig();
-    const turn = 20;
+    const turn = 30;
     const base = makeParagraph(40);
     const msg1 = makeToolMessage("read", { path: "/f" }, base, 1);
     const msg2 = makeToolMessage("read", { path: "/f" }, makeParagraph(40, "\nextra"), 2);
@@ -1149,32 +1149,32 @@ describe("near-duplicate dedup (SimHash)", () => {
 // with an EWMA of the observed turn-gap between cache-busting events.
 
 describe("adaptive E_turns estimate (Cost-ROI)", () => {
-  it("cold start: eTurnsEstimate defaults to 5 (the prior hardcoded constant)", () => {
+  it("cold start: eTurnsEstimate defaults to 20 provider requests", () => {
     const state = makeState();
-    expect(state.eTurnsEstimate).toBe(5);
+    expect(state.eTurnsEstimate).toBe(20);
   });
 
   it("the first recorded bust only seeds lastCacheBustTurn; the estimate is unchanged", () => {
     const state = makeState();
     recordCacheBust(state, 10);
     expect(state.lastCacheBustTurn).toBe(10);
-    expect(state.eTurnsEstimate).toBe(5);
+    expect(state.eTurnsEstimate).toBe(20);
   });
 
   it("folds the observed turn-gap into the EWMA on subsequent busts", () => {
     const state = makeState();
     recordCacheBust(state, 10); // seed, no gap yet
-    recordCacheBust(state, 12); // gap = 2 -> 0.3*2 + 0.7*5 = 4.1
-    expect(state.eTurnsEstimate).toBeCloseTo(4.1, 5);
-    recordCacheBust(state, 14); // gap = 2 -> 0.3*2 + 0.7*4.1 = 3.47
-    expect(state.eTurnsEstimate).toBeCloseTo(3.47, 5);
+    recordCacheBust(state, 12); // gap = 2 -> 0.3*2 + 0.7*20 = 14.6
+    expect(state.eTurnsEstimate).toBeCloseTo(14.6, 5);
+    recordCacheBust(state, 14);
+    expect(state.eTurnsEstimate).toBeCloseTo(10.82, 5);
   });
 
-  it("clamps an outlier gap to 30 turns before folding it in", () => {
+  it("clamps an outlier gap to 120 requests before folding it in", () => {
     const state = makeState();
     recordCacheBust(state, 1);
-    recordCacheBust(state, 1000); // gap = 999, clamped to 30 -> 0.3*30 + 0.7*5 = 12.5
-    expect(state.eTurnsEstimate).toBeCloseTo(12.5, 5);
+    recordCacheBust(state, 1000); // gap = 999, clamped to 120 -> 0.3*120 + 0.7*20 = 50
+    expect(state.eTurnsEstimate).toBeCloseTo(50, 5);
   });
 
   it("cachePruneAllowed's P2 formula path uses the adaptive estimate, not a fixed constant", () => {
@@ -1188,7 +1188,7 @@ describe("adaptive E_turns estimate (Cost-ROI)", () => {
     const highEstimate = makeState();
     highEstimate.lastRequestTime = 900;
     highEstimate.lastCacheMiss = false;
-    // eTurnsEstimate defaults to 5 (cold-start prior): 30*5=150 > 100 -> prune
+    // The cold-start prior is high enough that 30 saved tokens amortize the rewrite.
     expect(cachePruneAllowed(config, highEstimate, 1000, activeTokens, candidateSavings)).toBe(true);
 
     const lowEstimate = makeState();
@@ -1237,8 +1237,8 @@ describe("nudge escalation", () => {
   it("buildNudgeText escalates wording once the streak crosses the threshold", () => {
     const base = buildNudgeText("upper", 420_000, 500_000, 0);
     const escalated = buildNudgeText("upper", 420_000, 500_000, ESCALATION_STREAK_THRESHOLD);
-    expect(base).not.toContain("consecutive turn");
-    expect(escalated).toContain(`${ESCALATION_STREAK_THRESHOLD}th consecutive turn`);
+    expect(base).not.toContain("consecutive request");
+    expect(escalated).toContain(`${ESCALATION_STREAK_THRESHOLD}th consecutive request`);
   });
 });
 
@@ -1250,20 +1250,20 @@ describe("nudge escalation", () => {
 describe("buildTightenedRecencyConfig", () => {
   it("clamps recencyGuardTurns AND every tool class's retentionTurns to maxTurns", () => {
     const config = makeConfig({ recencyGuardTurns: 10 });
-    expect(getRetentionTurns("read", config)).toBe(5); // per-class default (user-turn units), unaffected by recencyGuardTurns
+    expect(getRetentionTurns("read", config)).toBe(20); // Per-class default overrides recencyGuardTurns.
     expect(getRetentionTurns("unclassified-tool", config)).toBe(10); // falls back to recencyGuardTurns
 
     const tightened = buildTightenedRecencyConfig(config, 2);
     expect(tightened.recencyGuardTurns).toBe(2);
-    expect(getRetentionTurns("read", tightened)).toBe(2); // now reachable (was 5, clamped to 2)
-    expect(getRetentionTurns("glob", tightened)).toBe(2); // was 2, stays 2
+    expect(getRetentionTurns("read", tightened)).toBe(2);
+    expect(getRetentionTurns("glob", tightened)).toBe(2);
     expect(getRetentionTurns("unclassified-tool", tightened)).toBe(2);
   });
 
   it("does not raise retention for classes already below maxTurns", () => {
-    const config = makeConfig({ recencyGuardTurns: 10 }); // glob retentionTurns=2 by default (user-turn units)
-    const tightened = buildTightenedRecencyConfig(config, 5);
-    expect(getRetentionTurns("glob", tightened)).toBe(2); // min(2,5) = 2, unchanged
+    const config = makeConfig({ recencyGuardTurns: 10 });
+    const tightened = buildTightenedRecencyConfig(config, 10);
+    expect(getRetentionTurns("glob", tightened)).toBe(8);
   });
 });
 
@@ -1287,7 +1287,7 @@ describe("profile precedence: explicit overrides win over profile defaults", () 
 
   it("profile default applies when no explicit override is given", () => {
     const config = resolveConfig("s", { profile: "code" });
-    expect(config.recencyGuardTurns).toBe(8); // code profile default
+    expect(config.recencyGuardTurns).toBe(32); // code profile default
   });
 
   it("runtime layer wins over model layer profile", () => {
@@ -1412,10 +1412,11 @@ describe("token calibration and model-visible request metrics", () => {
       minRepruneInterval: 0,
     });
     // User-only history cannot shrink while preserving every user text. Use
-    // removable work plus a protected recent-user suffix to test the reserve.
+    // removable work plus a small protected request suffix to test the reserve.
     const messages = [
       ...Array.from({ length: 6 }, () => makeAssistantMessage("x".repeat(4000))),
-      ...Array.from({ length: 4 }, () => makeUserMessage("continue")),
+      ...Array.from({ length: 4 }, () => makeAssistantMessage("continuing")),
+      makeUserMessage("continue"),
     ];
     const result = runPipeline(
       { messages, state, config, nowMs: 1_000, injectContextStatus: true },
@@ -1425,6 +1426,37 @@ describe("token calibration and model-visible request metrics", () => {
     expect(result.messages.some(message => message.parts.some(
       part => part.type === "text" && part.text.includes("Context status"),
     ))).toBe(true);
+  });
+
+  it("mid-loop keeps the anchored status, fits the provider cap and leaves the latest result alone", () => {
+    const state = createInitialState("mid-loop-cap");
+    const tokenizer = new CharTokenizer();
+    const user = makeUserMessage("Keep this request");
+    const old = makeToolMessage("read", { path: "/old" }, makeLargeOutput(8_000), 1);
+    const latest = makeToolMessage("shell", { command: "true" }, makeLargeOutput(6_000), 25);
+    const messages = [user, old, latest];
+    const callId = (latest.parts[0] as ToolPart).callId;
+    state.currentTurn = 25;
+    state.contextTokenMetrics.anchoredStatus = { userMessageId: user.id, text: "First request status." };
+    const modelContextLimit = estimateContextTokens(messages, tokenizer) + 32;
+    const config = makeConfig({
+      modelContextLimit,
+      automation: { automaticPruning: true, modelCompression: false },
+      hardCap: "100%",
+      profile: "code",
+      nudges: { ...buildDefaultConfig("test").nudges, maskTriggerThreshold: 10_000 },
+    });
+    const result = runPipeline({
+      messages, state, config, nowMs: 1, injectContextStatus: true,
+      request: { id: latest.id },
+    }, { tokenizer, workspaceDir: "/ws" });
+    const lastResult = result.messages.at(-1)!.parts[0] as ToolPart;
+    expect(result.estimatedTokens).toBeLessThanOrEqual(modelContextLimit);
+    expect(state.maskDecisions.has((old.parts[0] as ToolPart).callId)).toBe(true);
+    expect(state.maskDecisions.has(callId)).toBe(false);
+    expect(lastResult.output).toBe((latest.parts[0] as ToolPart).output);
+    const userText = result.messages[0].parts[0];
+    expect(userText.type === "text" ? userText.text : "").toContain("First request status.");
   });
 
   it("omits status injection when protected content cannot fit the provider cap", () => {
@@ -1480,8 +1512,8 @@ describe("hardCap Phase 2 contiguous emergency spans", () => {
     const tok = new CharTokenizer();
     const state = createInitialState("t");
 
-    // Layout: [tool(0), user(1), tool(2), user(3), recent×4]
-    // keepRecent = max(recencyGuardTurns=0, 4) = 4 → cutoff = 4 (indices 0-3 are candidates)
+    // Both tool requests are old. The newer user text does not need to be archived
+    // to reach the cap, and the intervening user travels with the two old outputs.
     //
     // Pre-mark both tool calls as already-masked in messageIndex so Phase 1 is
     // a no-op (observationMask skips already-masked callIds). The message CONTENT
@@ -1583,7 +1615,7 @@ describe("telemetry events emitted via PipelineServices callback", () => {
 
   it("emits dedup events when dedup decides a callId (new decision only)", () => {
     const state = createInitialState("t");
-    state.currentTurn = 20;
+    state.currentTurn = 21;
     const LARGE = makeLargeOutput(2000);
     const m1 = makeToolMessage("read", { path: "/f" }, LARGE, 1);
     const m2 = makeToolMessage("read", { path: "/f" }, LARGE, 2);
@@ -1608,7 +1640,7 @@ describe("telemetry events emitted via PipelineServices callback", () => {
 
   it("emits mask events when observationMask fires", () => {
     const state = createInitialState("t");
-    state.currentTurn = 20;
+    state.currentTurn = 21;
     const msg = makeToolMessage("read", { path: "/f" }, makeLargeOutput(3000), 1);
 
     const events: TelemetryEvent[] = [];
@@ -1731,7 +1763,7 @@ describe("projection edits are cache-coalesced", () => {
   it("deferred dedup rides the edit's invalidation instead of causing a second one", () => {
     const build = () => {
       const state = makeState();
-      state.currentTurn = 20;
+      state.currentTurn = 21;
       state.lastRequestTime = 1_000;
       state.lastCacheMiss = false;
       const duplicate = makeLargeOutput(4_000);
@@ -1869,9 +1901,9 @@ describe("projection edits are cache-coalesced", () => {
     expect(state.hasRecordedCacheBust).toBe(true);
     expect(state.lastCacheBustTurn).toBe(0);
     recordCacheBust(state, 0);
-    expect(state.eTurnsEstimate).toBe(5);
+    expect(state.eTurnsEstimate).toBe(20);
     recordCacheBust(state, 2);
-    expect(state.eTurnsEstimate).toBeCloseTo(4.1, 5);
+    expect(state.eTurnsEstimate).toBeCloseTo(14.6, 5);
   });
 
   it("uses stable message position when edited messages share a timestamp", () => {

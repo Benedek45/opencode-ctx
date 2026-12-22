@@ -1,5 +1,6 @@
 // PolyForm Noncommercial License 1.0.0 — see LICENSE
 // Core session state shape. Persisted between turns.
+export const INITIAL_REQUEST_REUSE = 20;
 /** Create a fresh CoreState for a new session. */
 export function createInitialState(sessionId) {
     return {
@@ -50,10 +51,11 @@ export function createInitialState(sessionId) {
         lastPruneCompressRuns: 0,
         lastRequestTime: 0,
         lastCacheMiss: false,
-        eTurnsEstimate: 5,
+        eTurnsEstimate: INITIAL_REQUEST_REUSE,
         hasRecordedCacheBust: false,
         lastCacheBustTurn: 0,
         tokenCalibration: { ratio: 1.0, sampleCount: 0 },
+        calibrationBasis: "request",
         contextTokenMetrics: {},
         fullRestructureTriggered: false,
         stats: {
@@ -70,6 +72,7 @@ export function createInitialState(sessionId) {
         systemPromptTokens: 0,
         compressionTiming: {},
         currentTurn: 0,
+        turnClock: "request",
         activeProfile: "documents",
     };
 }

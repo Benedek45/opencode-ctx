@@ -12,13 +12,13 @@ export interface CtxPluginOptions {
     sessionCache?: Partial<SessionCacheOptions>;
     /** Active profile: "documents" | "code" | "balanced". Default: "documents". */
     profile?: string;
-    /** Recency guard turns. Default: 10. */
+    /** Unclassified tool retention in provider requests. Default: 20. */
     recencyGuardTurns?: number;
     /** Model-driven compression request guard. Default: 3; 0 disables. */
     compressionRecencyRequests?: number;
     /** Per-tool retention classes; provider/model/runtime layers may override these. */
     toolClasses?: CoreConfig["toolClasses"];
-    /** Minimum turns between masking passes. Default: 3. */
+    /** Minimum requests between normal masking passes. Default: 10. */
     minRepruneInterval?: number;
     /** Minimum tokens a masking pass must recover. Default: 2000. */
     clearAtLeast?: number;
@@ -71,6 +71,11 @@ export interface CtxPluginOptions {
     };
     /** Tokenizer implementation. Char mode is fast and provider-calibrated. */
     tokenizer?: "auto" | "char" | "anthropic";
+    /** Self-monitoring for possible plugin bugs. `notify` adds a chat note; /ctx-health always works. Default: both on. */
+    monitor?: {
+        enabled?: boolean;
+        notify?: boolean;
+    };
     /** Opt-in isolated SDK summarizer; never inherits a paid/default model silently. */
     summaryWorker?: {
         enabled?: boolean;
@@ -83,6 +88,10 @@ export interface CtxPluginOptions {
         sdkVersion?: "v1" | "v2";
     };
 }
+export declare function validateMonitor(value: unknown): {
+    enabled: boolean;
+    notify: boolean;
+};
 export declare function validateSummaryWorker(value: unknown): {
     enabled: boolean;
     model: string;

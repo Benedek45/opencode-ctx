@@ -21,7 +21,6 @@ afterEach(async () => {
 });
 
 const KEY = "anthropic\u0000claude-test";
-const DAY = 24 * 60 * 60 * 1000;
 
 describe("calibration priors", () => {
   it("keeps only measurements from large, repeatedly sampled requests", async () => {
@@ -34,19 +33,27 @@ describe("calibration priors", () => {
     expect(priors.get(KEY)).toBe(1.6);
   });
 
-  it("prefers the measurement taken at the largest request until it goes stale", async () => {
-    let now = 1_000_000;
-    const priors = new CalibrationPriors(calibrationPriorsFile(await root()), () => now);
-    expect(priors.record(KEY, 1.5, 5, 400_000)).toBe(true);
-    // A much smaller request has a more inflated ratio and must not replace it.
-    expect(priors.record(KEY, 2.4, 5, 120_000)).toBe(false);
-    // The same value at a similar size is not rewritten.
-    expect(priors.record(KEY, 1.505, 6, 410_000)).toBe(false);
-    expect(priors.record(KEY, 1.45, 7, 380_000)).toBe(true);
-    expect(priors.get(KEY)).toBe(1.45);
-    now += 31 * DAY;
-    expect(priors.record(KEY, 2.0, 5, 120_000)).toBe(true);
-    expect(priors.get(KEY)).toBe(2.0);
+  it("replaces a wrong value from a huge request with the next plausible measurement", async () => {
+    const priors = new CalibrationPriors(calibrationPriorsFile(await root()));
+    expect(priors.record(KEY, 0.9, 5, 6_000_000)).toBe(true);
+    // Request size does not protect a stored value.
+    expect(priors.record(KEY, 1.5, 5, 120_000)).toBe(true);
+    // A nearly identical value is not rewritten.
+    expect(priors.record(KEY, 1.52, 6, 410_000)).toBe(false);
+    expect(priors.get(KEY)).toBe(1.5);
+  });
+
+  it("never stores a ratio that cannot be a tokenizer mismatch", async () => {
+    const priors = new CalibrationPriors(calibrationPriorsFile(await root()));
+    expect(priors.record(KEY, 0.1, 5, 6_000_000)).toBe(false);
+    expect(priors.record(KEY, 6.2, 5, 300_000)).toBe(false);
+    expect(priors.get(KEY)).toBeUndefined();
+  });
+
+  it("ignores version 1 files, whose ratios include uncounted overhead", async () => {
+    const file = calibrationPriorsFile(await root());
+    await writeFile(file, JSON.stringify({ version: 1, models: { [KEY]: { ratio: 1.6, baseTokens: 300_000, updatedAt: 1 } } }));
+    expect(new CalibrationPriors(file).get(KEY)).toBeUndefined();
   });
 
   it("persists owner-only, survives a new instance, and merges another writer's models", async () => {
@@ -70,7 +77,7 @@ describe("calibration priors", () => {
     const priors = new CalibrationPriors(file, Date.now, error => errors.push(error));
     expect(priors.get(KEY)).toBeUndefined();
     expect(errors).toHaveLength(1);
-    await writeFile(file, JSON.stringify({ version: 1, models: { [KEY]: { ratio: 99, baseTokens: 1, updatedAt: 1 }, ok: { ratio: 1.2, baseTokens: 200_000, updatedAt: 1 } } }));
+    await writeFile(file, JSON.stringify({ version: 2, models: { [KEY]: { ratio: 99, baseTokens: 1, updatedAt: 1 }, ok: { ratio: 1.2, baseTokens: 200_000, updatedAt: 1 } } }));
     const filtered = new CalibrationPriors(file);
     expect(filtered.get(KEY)).toBeUndefined();
     expect(filtered.get("ok")).toBe(1.2);

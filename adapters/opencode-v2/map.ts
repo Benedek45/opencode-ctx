@@ -28,6 +28,7 @@ import type {
   HostUserMessage,
 } from "../opencode/host-types.js";
 import { createHash } from "node:crypto";
+import { isImageMime, type Attachment } from "../opencode/image-parts.js";
 
 // ── Loose structural V2 shapes (authoritative types: @opencode/ai, @opencode/schema) ──
 
@@ -65,6 +66,7 @@ export interface ContextMapOptions {
   tokensFor?: (messageId: string) => V2TokenUsage | undefined;
   /** Project root used for HostAssistantMessage.path (archive metadata only). */
   projectRoot?: string;
+  decodeMediaMessage?: (schema: unknown, fields: Record<string, unknown>) => V2Message;
 }
 
 interface PartStash {
@@ -97,6 +99,10 @@ function compactStash(part: HostPart, stash: PartStash): CompactPayload | { vers
   if (part.type === "text" || part.type === "reasoning") {
     const { text: _text, ...extras } = stash.part!;
     return { version: 2, template: ["value", { part: extras }] };
+  }
+  if (part.type === "v2-media") {
+    // Asset.toJSON encodes byte sources losslessly. A structured clone loses it.
+    return { version: 1, payload: JSON.parse(JSON.stringify(stash)) as PartStash };
   }
   if (part.type !== "tool") return { version: 1, payload: structuredClone(stash) };
   const tool = part as HostToolPart;
@@ -267,10 +273,36 @@ export function toolContentText(content: unknown): string {
     if (record.type === "text" && typeof record.text === "string") return record.text;
     if (record.type === "file") {
       const name = typeof record.name === "string" ? `${record.name} ` : "";
-      return `[file ${name}${String(record.mime ?? "")} ${String(record.uri ?? "")}]`.replace(/\s+\]/, "]");
+      const uri = typeof record.uri === "string" && !record.uri.startsWith("data:") ? record.uri : "";
+      return `[file ${name}${String(record.mime ?? "")} ${uri}]`.replace(/\s+\]/, "]");
     }
     return stringify(item);
   }).join("\n");
+}
+
+function toolAttachments(content: unknown): Attachment[] {
+  if (!Array.isArray(content)) return [];
+  return content.flatMap(item => item?.type === "file" && typeof item.mime === "string" && typeof item.uri === "string"
+    ? [{ mime: item.mime, url: item.uri, filename: item.name }] : []);
+}
+
+function attachToolFiles(state: HostToolState, content: unknown): void {
+  const attachments = toolAttachments(content);
+  if (state.status === "completed" && attachments.length > 0) state.attachments = attachments;
+}
+
+/** Older V2 archives embedded file URIs in output text and kept files in the result payload. */
+export function normalizeV2HandoffPart(part: HostPart): HostPart {
+  if (part.type !== "tool") return part;
+  const tool = part as HostToolPart;
+  if (tool.state.status !== "completed" || tool.state.attachments?.length) return part;
+  const archive = archivedStash(part);
+  const result = archive?.result?.result as { type?: string; value?: unknown } | undefined;
+  if (result?.type !== "content") return part;
+  const attachments = toolAttachments(result.value);
+  if (attachments.length === 0) return part;
+  return { ...tool, state: { ...tool.state, attachments,
+    output: archive?.output === tool.state.output ? toolContentText(result.value) : tool.state.output } };
 }
 
 function stringify(value: unknown): string {
@@ -381,8 +413,16 @@ function defaultMake(fields: Record<string, unknown>, template?: V2Message): V2M
 export function contextToHost(messages: ReadonlyArray<V2Message>, options: ContextMapOptions): ContextPlan {
   const { sessionID, model } = options;
   const projectRoot = options.projectRoot ?? "";
-  const template = messages.find(message => message && typeof message === "object");
-  const make = (fields: Record<string, unknown>, base?: V2Message) => defaultMake(fields, base ?? template);
+  const make = (fields: Record<string, unknown>, base?: V2Message) => {
+    const template = base ?? messages.find(message => message?.role === fields.role) ?? messages[0];
+    const content = fields.content as V2ContentPart[];
+    const ctor = template?.constructor;
+    if (ctor && "ast" in ctor && options.decodeMediaMessage && content.some(part =>
+      part.type === "media" && typeof (part.media as { inline?: unknown } | undefined)?.inline !== "function")) {
+      return options.decodeMediaMessage(ctor, JSON.parse(JSON.stringify(fields)) as Record<string, unknown>);
+    }
+    return defaultMake(fields, template);
+  };
   const entries: HostMessageEntry[] = [];
   const passthrough: Array<{ index: number; message: V2Message }> = [];
   const origins = new Map<string, EntryOrigin>();
@@ -459,6 +499,7 @@ export function contextToHost(messages: ReadonlyArray<V2Message>, options: Conte
         if (inline) {
           const state = toolResultState(inline);
           tool.state = toolState(state.status, input, state.output, tool.tool, lastCreated);
+          attachToolFiles(tool.state, (inline.result as { value?: unknown } | undefined)?.value);
           Object.assign(stash.get(partId)!, { result: inline, resultInline: true, output: state.output });
         } else {
           pending.set(part.id, parts.length);
@@ -489,6 +530,7 @@ export function contextToHost(messages: ReadonlyArray<V2Message>, options: Conte
       const tool = parts[position] as HostToolPart;
       const state = toolResultState(result);
       tool.state = toolState(state.status, tool.state.input, state.output, tool.tool, lastCreated);
+      attachToolFiles(tool.state, (result.result as { value?: unknown } | undefined)?.value);
       Object.assign(stash.get(tool.id)!, { result, resultMessage: candidate, output: state.output });
       consumed.add(next);
       group.push(candidate);
@@ -496,7 +538,10 @@ export function contextToHost(messages: ReadonlyArray<V2Message>, options: Conte
 
     const tokens = options.tokensFor?.(id);
     const entry: HostMessageEntry = {
-      info: assistantInfo(id, sessionID, createdFor(id), lastUserId, model, tokens, projectRoot),
+      info: assistantInfo(id, sessionID, createdFor(id), lastUserId, model, tokens, projectRoot, {
+        ctxInFlight: content.length === 0 || content.every(part =>
+          (part.type === "text" || part.type === "reasoning") && typeof part.text === "string" && !part.text.trim()),
+      }),
       parts,
     };
     entries.push(entry);
@@ -576,7 +621,9 @@ function rebuildEntry(entry: HostMessageEntry, origin: EntryOrigin | undefined, 
   const template = origin?.messages[0];
   const role = entry.info.role === "assistant" ? "assistant" : "user";
   const content: V2ContentPart[] = [];
-  const toolMessages: V2Message[] = [];
+  const toolMessages: Array<{ index: number; message: V2Message }> = [];
+  const originalContent = template?.content;
+  const inlinePositions = new Map<V2ContentPart, number>();
 
   for (const part of entry.parts) {
     const stashed = plan.stash.get(part.id) ?? archivedStash(part);
@@ -597,21 +644,44 @@ function rebuildEntry(entry: HostMessageEntry, origin: EntryOrigin | undefined, 
       const result = rebuildToolResult(tool, stashed);
       if (!result) continue;
       if (stashed?.resultInline) {
+        if (stashed.result && originalContent?.includes(stashed.result)) {
+          inlinePositions.set(result, originalContent.indexOf(stashed.result));
+        }
         content.push(result);
-      } else if (stashed?.resultMessage && result === stashed.result) {
-        toolMessages.push(stashed.resultMessage);
       } else {
-        toolMessages.push(plan.make({ role: "tool", content: [result] }, stashed?.resultMessage ?? template));
+        const resultMessage = stashed?.resultMessage;
+        const index = resultMessage && origin ? origin.messages.indexOf(resultMessage) : -1;
+        const resultContent = resultMessage?.content.map(part => part === stashed?.result ? result : part) ?? [result];
+        const message = resultMessage && result === stashed?.result ? resultMessage
+          : plan.make({ ...resultMessage, role: "tool", content: resultContent }, resultMessage ?? template);
+        toolMessages.push({ index: index < 0 ? Number.POSITIVE_INFINITY : index, message });
       }
       continue;
     }
     if (part.type === "compaction") continue;
+    if (part.type === "file") {
+      const file = part as HostPart & Attachment;
+      const inline = typeof file.url === "string" && /^data:[^;,]+;base64,(.*)$/is.exec(file.url);
+      if (isImageMime(file.mime) && inline) {
+        content.push({ type: "media", ...(file.filename ? { filename: file.filename } : {}),
+          media: { source: { type: "base64", mediaType: file.mime, data: inline[1] } } });
+        continue;
+      }
+    }
     // Opaque V2 parts (media, provider compaction, effort, ...) pass through unchanged.
     if (stashed?.part) content.push(stashed.part);
     else if (part.type.startsWith("v2-")) throw new Error(`V2 recovery payload unavailable for ${part.id} (${part.type})`);
   }
 
   const messages: V2Message[] = [];
+  if (inlinePositions.size > 0) {
+    // Keep inline results at their original positions relative to other parts.
+    const inline = content.filter(part => inlinePositions.has(part));
+    const other = content.filter(part => !inlinePositions.has(part));
+    inline.sort((left, right) => inlinePositions.get(left)! - inlinePositions.get(right)!);
+    for (const result of inline) other.splice(inlinePositions.get(result)!, 0, result);
+    content.splice(0, content.length, ...other);
+  }
   if (content.length > 0) {
     const fields: Record<string, unknown> = { id: entry.info.id, role, content };
     if (template?.metadata !== undefined) fields.metadata = template.metadata;
@@ -619,7 +689,7 @@ function rebuildEntry(entry: HostMessageEntry, origin: EntryOrigin | undefined, 
     if (template?.native !== undefined) fields.native = template.native;
     messages.push(plan.make(fields, template));
   }
-  messages.push(...toolMessages);
+  messages.push(...toolMessages.sort((left, right) => left.index - right.index).map(({ message }) => message));
   return messages;
 }
 
@@ -628,6 +698,30 @@ function rebuildToolResult(tool: HostToolPart, stashed: PartStash | undefined): 
   if (state.status !== "completed" && state.status !== "error") return undefined;
   const output = state.status === "completed" ? state.output : state.error;
   if (stashed?.result && stashed.result.id === tool.callID) {
+    if (state.status === "completed" && state.attachments?.length) {
+      const descriptions = new Map(state.ctxImageDescriptions?.map(image => [image.attachmentIndex, image.description]));
+      if (output === stashed.output && descriptions.size === 0) return stashed.result;
+      const original = stashed.result.result as { type?: string; value?: unknown } | undefined;
+      const originalContent = original?.type === "content" && Array.isArray(original.value) ? original.value : [];
+      let fileIndex = 0;
+      const files = originalContent.flatMap(item => {
+        if (item?.type !== "file" || typeof item.uri !== "string" || typeof item.mime !== "string") {
+          return output === stashed.output ? [item] : [];
+        }
+        const description = descriptions.get(fileIndex++);
+        return description === undefined ? [item] : [{ type: "text", text: description }];
+      });
+      if (!fileIndex) {
+        state.attachments.forEach((file, index) => {
+          const description = descriptions.get(index);
+          files.push(description === undefined
+            ? { type: "file", uri: file.url, mime: file.mime, name: file.filename }
+            : { type: "text", text: description });
+        });
+      }
+      if (output !== stashed.output || originalContent.length === 0) files.unshift({ type: "text", text: output });
+      return { ...stashed.result, result: { type: "content", value: files } };
+    }
     if (output === stashed.output) return stashed.result;
     return { ...stashed.result, result: { type: "text", value: output } };
   }
@@ -650,7 +744,7 @@ export interface V2SessionMessage {
 
 /**
  * Map persisted V2 session history (`session.context`) onto V1 host entries for
- * the handoff/remote-capture readers. Ids, tool call ids and tool output text
+ * the handoff reader. Ids, tool call ids and tool output text
  * match {@link contextToHost} so durable state keyed by them stays consistent.
  */
 export function sessionHistoryToHost(
@@ -673,9 +767,14 @@ export function sessionHistoryToHost(
     const files = Array.isArray(message.files) && message.files.length > 0 ? message.files : undefined;
     if (!text && !files) return;
     const parts: HostPart[] = text ? [{ id: `${message.id}:0`, sessionID, messageID: message.id, type: "text", text }] : [];
-    // Native prompt file descriptors are not model-level media parts. Preserve
-    // them as an explicit unsupported record: handoff must reject, not omit files.
-    if (files) parts.push({ id: `${message.id}:files`, sessionID, messageID: message.id, type: "v2-history-files", files: structuredClone(files) });
+    files?.forEach((file, index) => {
+      const base = { id: `${message.id}:file:${index}`, sessionID, messageID: message.id };
+      if (typeof file?.mime === "string" && typeof file.data === "string") {
+        parts.push({ ...base, type: "file", mime: file.mime, url: `data:${file.mime};base64,${file.data}`, filename: file.name });
+      } else {
+        parts.push({ ...base, type: "v2-history-files", files: [structuredClone(file)] });
+      }
+    });
     if (compaction) parts.push({ id: `${message.id}:compaction`, sessionID, messageID: message.id, type: "compaction", auto: true });
     entries.push({ info: userInfo(message.id, sessionID, createdFor(message), lastModel), parts });
     lastUserId = message.id;
@@ -744,6 +843,7 @@ export function sessionHistoryToHost(
           let hostState: HostToolState;
           if (state.status === "completed") {
             hostState = toolState("completed", input, toolContentText(state.content), name, created);
+            attachToolFiles(hostState, state.content);
           } else if (state.status === "error") {
             hostState = toolState("error", input, errorText(state.error), name, created);
           } else if (state.status === "running") {

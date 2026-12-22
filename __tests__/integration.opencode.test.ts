@@ -225,7 +225,8 @@ function buildSession(sessionId = SESSION_ID): HostMessageEntry[] {
   const u7 = makeUser("What do you need next?", sessionId);
   const a7 = makeAssistant("I need the financial data.", undefined, sessionId);
 
-  return [u1, a1, u2, a2, u3, a3, u4, a4, u5, a5, u6, a6, u7, a7];
+  const toolLoop = Array.from({ length: 20 }, () => makeAssistant("Checking details.", undefined, sessionId));
+  return [u1, a1, u2, a2, u3, a3, u4, a4, u5, a5, ...toolLoop, u6, a6, u7, a7];
 }
 
 // ── Plugin factory helper ─────────────────────────────────────────────────────
@@ -278,7 +279,7 @@ describe("A. CtxPlugin hook shape", () => {
   });
 });
 
-describe("monotonic adapter turns after shortened history", () => {
+describe("monotonic request counts after shortened history", () => {
   type TurnTestHooks = {
     "experimental.chat.messages.transform": (input: { sessionID: string }, output: MessagesTransformOutput) => Promise<void>;
     "experimental.chat.system.transform": (input: SystemTransformInput, output: SystemTransformOutput) => Promise<void>;
@@ -322,32 +323,34 @@ describe("monotonic adapter turns after shortened history", () => {
             await hooks["experimental.chat.messages.transform"]!({ sessionID: sessionId }, output);
             return output.messages;
           };
-          const users = Array.from({ length: 10 }, () => makeUser("continue", sessionId));
-          await transform([...users, makeAssistant("ready", undefined, sessionId)]);
-          expect((await persistence.load(sessionId))!.currentTurn).toBe(10);
-          const fresh = ["read", "grep"].map(name => makeAssistant("inspect", {
+           const user = makeUser("continue", sessionId);
+           const responses = Array.from({ length: 10 }, () => makeAssistant("ready", undefined, sessionId));
+           await transform([user, ...responses]);
+           expect((await persistence.load(sessionId))!.currentTurn).toBe(10);
+           const fresh = ["read"].map(name => makeAssistant("inspect", {
             name, input: { filePath: `/source-${name}.ts` }, output: largeOutput(16_000),
           }, sessionId));
           const assertExact = (projected: HostMessageEntry[], sources: HostMessageEntry[]) => {
             for (const source of sources) {
-              expect(projected.find(entry => entry.info.id === source.info.id)?.parts.filter(p => p.type === "tool"))
-                .toEqual(source.parts.filter(p => p.type === "tool"));
+               const tool = projected.find(entry => entry.info.id === source.info.id)?.parts.find(p => p.type === "tool") as HostToolPart | undefined;
+               const original = source.parts.find(p => p.type === "tool") as HostToolPart;
+               expect(tool?.state.status === "completed" && tool.state.output)
+                 .toEqual(original.state.status === "completed" && original.state.output);
             }
           };
           for (let refeed = 0; refeed < 2; refeed++) {
-            assertExact(await transform([users[9], ...fresh]), fresh);
+             assertExact(await transform([responses[9], ...fresh]), fresh);
             const state = (await persistence.load(sessionId))!;
-            expect(state.currentTurn).toBe(10);
+             expect(state.currentTurn).toBe(11);
             expect(state.maskDecisions.size).toBe(0);
             expect(state.hardCapDroppedIds.size).toBe(0);
             expect(state.lastCacheBustTurn).toBe(7);
             expect(state.lastMaskingPassTurn).toBe(7);
             expect(state.eTurnsEstimate).toBe(seeded.eTurnsEstimate);
-            expect(state.turnBasis!.messageTurns).toHaveLength(3);
-            expect(toNeutral(fresh, state).flatMap(m => m.parts.filter(p => p.type === "tool").map(p => p.turn))).toEqual([10, 10]);
+             expect(state.turnBasis!.messageTurns).toHaveLength(2);
+             expect(toNeutral(fresh, state).flatMap(m => m.parts.filter(p => p.type === "tool").map(p => p.turn))).toEqual([11]);
           }
-          // No users and unresolvable parentIDs: even Phase 2's positional cutoff
-          // must not drop these newly observed tools. The clock must not advance.
+           // A disjoint tool-only tail advances once and keeps every unknown output fresh.
           const toolOnly = Array.from({ length: 8 }, (_, i) => {
             const entry = makeAssistant("", {
               name: i % 2 ? "grep" : "read", input: { path: `/partial-${i}` }, output: largeOutput(8_000),
@@ -358,21 +361,21 @@ describe("monotonic adapter turns after shortened history", () => {
           for (let refeed = 0; refeed < 2; refeed++) {
             assertExact(await transform(toolOnly), toolOnly);
             const state = (await persistence.load(sessionId))!;
-            expect(state.currentTurn).toBe(10);
+             expect(state.currentTurn).toBe(12);
             expect(state.maskDecisions.size + state.hardCapDroppedIds.size).toBe(0);
-            expect(state.turnBasis!.messageTurns).toHaveLength(toolOnly.length + 1);
+             expect(state.turnBasis!.messageTurns).toHaveLength(toolOnly.length);
           }
           const nextUser = makeUser("next user turn", sessionId);
           const nextRead = makeAssistant("new inspection", {
             name: "read", input: { path: "/next" }, output: largeOutput(16_000),
           }, sessionId);
-          const nextHistory = [users[9], ...fresh, nextUser, nextRead];
+           const nextHistory = [toolOnly.at(-1)!, nextUser, nextRead];
           for (let refeed = 0; refeed < 2; refeed++) {
             assertExact(await transform(nextHistory), [nextRead]);
             const state = (await persistence.load(sessionId))!;
-            expect(state.currentTurn).toBe(11);
-            expect(new Map(state.turnBasis!.messageTurns).get(nextRead.info.id)).toBe(11);
-            expect(state.maskDecisions.size).toBe(retentionTurns === 0 ? 2 : 0);
+             expect(state.currentTurn).toBe(13);
+             expect(new Map(state.turnBasis!.messageTurns).get(nextRead.info.id)).toBe(13);
+             expect(state.maskDecisions.size).toBe(retentionTurns === 0 && stage !== "escalation" ? 1 : 0);
           }
         } finally {
           await rm(storagePath, { recursive: true, force: true });
@@ -387,6 +390,7 @@ describe("monotonic adapter turns after shortened history", () => {
     try {
       const firstStore = new FilePersistence(join(root, "first"));
       const legacy = createInitialState(sessionId);
+      delete legacy.turnClock;
       legacy.currentTurn = 10;
       const old = makeAssistant("old result", { name: "read", callId: "old-call", input: {}, output: largeOutput(4_000) }, sessionId);
       legacy.maskDecisions.set("old-call", "persisted replacement");
@@ -398,7 +402,7 @@ describe("monotonic adapter turns after shortened history", () => {
       const initial = { messages: [old, user] };
       await first["experimental.chat.messages.transform"]!({ sessionID: sessionId }, initial);
       const saved = (await firstStore.load(sessionId))!;
-      expect(saved.currentTurn).toBe(10);
+      expect(saved.currentTurn).toBe(1);
       expect(saved.maskDecisions.get("old-call")).toBe("persisted replacement");
       // Different storage root avoids the adapter's process-shared session cache.
       const coldStore = new FilePersistence(join(root, "cold"));
@@ -407,13 +411,12 @@ describe("monotonic adapter turns after shortened history", () => {
       const fresh = makeAssistant("fresh", { name: "read", input: { path: "/fresh" }, output: largeOutput(4_000) }, sessionId);
       const output = { messages: structuredClone([old, user, fresh]) };
       await cold["experimental.chat.messages.transform"]!({ sessionID: sessionId }, output);
-      expect((await coldStore.load(sessionId))!.currentTurn).toBe(10);
-      expect(output.messages.find(e => e.info.id === fresh.info.id)!.parts.filter(p => p.type === "tool"))
-        .toEqual(fresh.parts.filter(p => p.type === "tool"));
+      expect((await coldStore.load(sessionId))!.currentTurn).toBe(2);
+      expect(JSON.stringify(output.messages.find(e => e.info.id === fresh.info.id)?.parts)).not.toContain("Context status");
       const oldTool = output.messages.find(e => e.info.id === old.info.id)!.parts.find(p => p.type === "tool") as HostToolPart;
       expect(oldTool.state.status === "completed" && oldTool.state.output).toBe("persisted replacement");
       await cold["experimental.chat.messages.transform"]!({ sessionID: sessionId }, { messages: [makeUser("disjoint new tail", sessionId), makeAssistant("ready", undefined, sessionId)] });
-      expect((await coldStore.load(sessionId))!.currentTurn).toBe(11);
+      expect((await coldStore.load(sessionId))!.currentTurn).toBe(3);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -473,7 +476,7 @@ describe("A2. model-specific context accounting", () => {
     expect(secondText?.type === "text" ? secondText.text : "").toContain("since prior request");
 
     // Re-feeding the same response cannot consume its usage a second time: the
-    // pending sample now targets secondUser, while response.parentID targets firstUser.
+    // pending sample now targets secondUser, with no newer response in this replay.
     await transform({ sessionID: sessionId }, {
       messages: [structuredClone(firstUser), structuredClone(response), structuredClone(secondUser)],
     });
@@ -491,6 +494,8 @@ describe("A2. model-specific context accounting", () => {
     const inFlight = makeAssistant("", undefined, sessionId);
     if (inFlight.info.role !== "assistant") throw new Error("fixture role");
     inFlight.info.parentID = secondUser.info.id;
+    delete inFlight.info.time.completed;
+    delete inFlight.info.finish;
     inFlight.info.providerID = "openai";
     inFlight.info.modelID = "gpt-5.6-sol";
     inFlight.info.tokens = {
@@ -502,17 +507,21 @@ describe("A2. model-specific context accounting", () => {
     const thirdUser = makeUser("after tool loop", sessionId);
     if (thirdUser.info.role !== "user") throw new Error("fixture role");
     thirdUser.info.model = { providerID: "openai", modelID: "gpt-5.6-sol" };
-    const toolLoopHistory = [firstUser, response, secondUser, siblingA, siblingB, inFlight, thirdUser]
-      .map(entry => structuredClone(entry));
+    const loopPrefix = [firstUser, response, secondUser, siblingA];
+    await transform({ sessionID: sessionId }, { messages: structuredClone([...loopPrefix, inFlight]) });
+    expect((await persistence.load(sessionId))?.currentTurn).toBe(2);
+    // The host may omit its stub from retention (e.g. after retry); a response
+    // with that exact ID is only used once the originally pending ID returns.
+    const beforeThirdUser = [...loopPrefix, { ...siblingB, info: { ...siblingB.info, id: inFlight.info.id } }];
+    const toolLoopHistory = [...beforeThirdUser, thirdUser].map(entry => structuredClone(entry));
     await transform({ sessionID: sessionId }, { messages: toolLoopHistory });
     state = await persistence.load(sessionId);
-    expect(state?.tokenCalibration.sampleCount).toBe(2);
+    expect(state?.tokenCalibration.sampleCount).toBe(3);
     expect(state?.contextTokenMetrics.consumedCalibrationAssistantIds?.sort())
-      .toEqual([siblingA.info.id, siblingB.info.id, response.info.id].sort());
-    expect(state?.contextTokenMetrics.consumedCalibrationAssistantIds).not.toContain(inFlight.info.id);
+      .toEqual([siblingA.info.id, inFlight.info.id, response.info.id].sort());
     await transform({ sessionID: sessionId }, { messages: toolLoopHistory.map(entry => structuredClone(entry)) });
     state = await persistence.load(sessionId);
-    expect(state?.tokenCalibration.sampleCount).toBe(2);
+    expect(state?.tokenCalibration.sampleCount).toBe(3);
 
     const claudeUser = makeUser("switch models", sessionId);
     if (claudeUser.info.role !== "user") throw new Error("fixture role");
@@ -527,7 +536,7 @@ describe("A2. model-specific context accounting", () => {
     // The measurement for the model that was left is kept, and switching back
     // resumes from it instead of an uncorrected estimate.
     const learned = state?.tokenCalibrationHistory?.find(entry => entry.modelKey === "openai\u0000gpt-5.6-sol");
-    expect(learned?.sampleCount).toBe(2);
+    expect(learned?.sampleCount).toBe(3);
     const backUser = makeUser("switch back", sessionId);
     if (backUser.info.role !== "user") throw new Error("fixture role");
     backUser.info.model = { providerID: "openai", modelID: "gpt-5.6-sol" };
@@ -535,7 +544,7 @@ describe("A2. model-specific context accounting", () => {
       messages: [structuredClone(firstUser), structuredClone(response), structuredClone(claudeUser), backUser],
     });
     state = await persistence.load(sessionId);
-    expect(state?.tokenCalibration).toEqual({ ratio: learned!.ratio, sampleCount: 2, modelKey: "openai\u0000gpt-5.6-sol" });
+    expect(state?.tokenCalibration).toEqual({ ratio: learned!.ratio, sampleCount: 3, modelKey: "openai\u0000gpt-5.6-sol" });
     // Claude was never measured here, so there is nothing to remember for it.
     expect(state?.tokenCalibrationHistory).toBeUndefined();
   });

@@ -11,6 +11,7 @@ export const EMERGENCY_USER_LIMIT = 32_768;
 export const EMERGENCY_INVENTORY_LIMIT = 8_192;
 export const EMERGENCY_RESOURCE_LIMIT = 64;
 export const EMERGENCY_GAP_PREFIX = "__ctx_emergency_gap_";
+type EmergencyRequest = CompressionRequest & { summary: string };
 
 /** UTF-16 code-unit bound; never split a surrogate pair at a cut. */
 function bounded(text: string, head: number, tail: number): string {
@@ -70,7 +71,7 @@ export function buildEmergencyDigest(messages: NeutralMessage[], config: CoreCon
 export function emergencyRequests(
   messages: NeutralMessage[], state: CoreState, config: CoreConfig, tokenizer: Tokenizer,
   options: { deferSilent?: boolean } = {},
-): CompressionRequest[] {
+): EmergencyRequest[] {
   let runs: NeutralMessage[][] = [];
   let run: NeutralMessage[] = [];
   for (const message of messages) {

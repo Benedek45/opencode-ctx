@@ -8,8 +8,8 @@ import type { TelemetryEvent } from "../../types/telemetry.js";
 import { PLACEHOLDER_STALE_ERROR_INPUT } from "../placeholders.js";
 import { isAlwaysProtected } from "./guards.js";
 
-/** Default number of turns after which an errored tool call's input is purged. */
-const DEFAULT_STALE_ERROR_TURNS = 3;
+/** Default request age after which an errored tool call's input is purged. */
+export const DEFAULT_STALE_ERROR_TURNS = 10;
 
 /** Result of the stale-error pass. */
 export interface StaleErrorResult {

@@ -13,12 +13,17 @@ export interface CalibrationPrior {
   updatedAt: number;
 }
 
-/** Below this size, unmeasured fixed overhead (tool schemas, framing) dominates the ratio. */
+/** Below this size, unmeasured framing still distorts the ratio. */
 export const PRIOR_MIN_BASE_TOKENS = 100_000;
 export const PRIOR_MIN_SAMPLES = 3;
-const PRIOR_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+/** Ratios outside this range describe one unusual session, not the model's tokenizer. */
+const PRIOR_MIN_RATIO = 0.25;
+const PRIOR_MAX_RATIO = 4;
+/** Smaller changes are not worth rewriting the file on every request. */
+const PRIOR_MIN_CHANGE = 0.05;
 const PRIOR_MAX_MODELS = 32;
-const FILE_VERSION = 1;
+/** Version 1 ratios also contained uncounted tool schemas and host notices. */
+const FILE_VERSION = 2;
 
 export function calibrationPriorsFile(storageRoot: string): string {
   return join(storageRoot, "ctx-calibration.json");
@@ -27,16 +32,15 @@ export function calibrationPriorsFile(storageRoot: string): string {
 function validPrior(value: unknown): value is CalibrationPrior {
   if (!value || typeof value !== "object") return false;
   const prior = value as Record<string, unknown>;
-  return typeof prior.ratio === "number" && Number.isFinite(prior.ratio) && prior.ratio >= 0.1 && prior.ratio <= 10
+  return typeof prior.ratio === "number" && prior.ratio >= PRIOR_MIN_RATIO && prior.ratio <= PRIOR_MAX_RATIO
     && typeof prior.baseTokens === "number" && Number.isFinite(prior.baseTokens) && prior.baseTokens > 0
     && typeof prior.updatedAt === "number" && Number.isFinite(prior.updatedAt);
 }
 
 /**
- * The ratio falls toward the tokenizer mismatch as a request grows, because the
- * unmeasured fixed overhead shrinks relative to it. Keeping the measurement taken
- * at the largest request therefore keeps the least inflated value, and a prior
- * applied to another large session errs low rather than high.
+ * Estimates count the whole request, so the ratio is the tokenizer mismatch and
+ * does not depend on request size. The newest measurement wins, which also lets
+ * a wrong value correct itself.
  */
 export class CalibrationPriors {
   private priors: Map<string, CalibrationPrior> | undefined;
@@ -54,17 +58,11 @@ export class CalibrationPriors {
   /** Returns true when the stored prior changed. */
   record(modelKey: string, ratio: number, sampleCount: number, baseTokens: number): boolean {
     if (sampleCount < PRIOR_MIN_SAMPLES || baseTokens < PRIOR_MIN_BASE_TOKENS) return false;
-    if (!Number.isFinite(ratio) || ratio < 0.1 || ratio > 10) return false;
+    if (!(ratio >= PRIOR_MIN_RATIO && ratio <= PRIOR_MAX_RATIO)) return false;
     const priors = this.load();
     const stored = priors.get(modelKey);
-    const now = this.now();
-    if (stored && now - stored.updatedAt < PRIOR_MAX_AGE_MS) {
-      // A clearly smaller request carries a more inflated ratio; keep the stored one.
-      if (baseTokens < stored.baseTokens * 0.8) return false;
-      // Nothing new to learn: avoid rewriting the file on every request of a growing session.
-      if (Math.abs(stored.ratio - ratio) < 0.01 && baseTokens < stored.baseTokens * 1.1) return false;
-    }
-    priors.set(modelKey, { ratio, baseTokens, updatedAt: now });
+    if (stored && Math.abs(stored.ratio - ratio) < PRIOR_MIN_CHANGE) return false;
+    priors.set(modelKey, { ratio, baseTokens, updatedAt: this.now() });
     this.persist(priors);
     return true;
   }

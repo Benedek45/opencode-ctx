@@ -5,7 +5,6 @@ export { collectHandoff, importHandoff, loadImportedSeed, composeRecoveryEntries
 export { encodeBundle, decodeBundle, PORTABLE_LIMITS } from "./portable-context.js";
 export { readBundleFile, writeBundleFile, parseHandoffArguments } from "./portable-context-io.js";
 export { createHandoffHostReader } from "./handoff-host.js";
-export { REMOTE_CONTEXT_BRIDGE_KEY, normalizeRemoteContextDirectory, registerRemoteContextBridge } from "./remote-context-bridge.js";
 export { toNeutral, applyNeutral } from "./map.js";
 export { buildCoreConfig, extractPluginOptions, isInternalModel, validateRuntimeConfig } from "./config.js";
 export { buildCompressTool, buildCompressMessageTool, buildCompressionArchiveSearchTool, buildCompressionArchiveRetrieveTool, buildCompressionArchiveReleaseTool, buildSessionCompressPrompt, } from "./tool.js";

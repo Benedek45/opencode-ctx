@@ -33,8 +33,10 @@
 import { cloneCoreState } from "../../types/state.js";
 import { CalibratedTokenizer } from "../../services/tokenizer.js";
 import { toNeutral, advanceTurnBasis, applyNeutral, cloneHostEntries, stripForeignProviderMetadata } from "./map.js";
+import { assistantInputUsage, isHostAssistant, isHostUser, requestPlacement } from "./request-clock.js";
 import { AnthropicTokenizer, buildServices, loadOrCreateState } from "./services.js";
-import { buildCoreConfig, extractPluginOptions, isInternalModel, validateRuntimeConfig, validateSessionCache, validateSummaryWorker } from "./config.js";
+import { buildCoreConfig, extractPluginOptions, isInternalModel, validateMonitor, validateRuntimeConfig, validateSessionCache, validateSummaryWorker } from "./config.js";
+import { decisionStamp, healthMonitor } from "./health-monitor.js";
 import { createOpenCodeSummarizer, isSummaryWorkerSession } from "./summary-worker.js";
 import { ProactiveCompressionScheduler } from "./proactive-compression.js";
 import { planCompressionCandidates } from "../../core/compress/eligibility.js";
@@ -73,7 +75,6 @@ import { createHandoffHostReader } from "./handoff-host.js";
 import { decodeBundle, encodeBundle } from "./portable-context.js";
 import { parseHandoffArguments, readBundleFile, writeBundleFile } from "./portable-context-io.js";
 import { collectHandoff, composeRecoveryEntries, importHandoff, loadImportedSeed, localHandoffResourceReader, } from "./context-handoff.js";
-import { normalizeRemoteContextDirectory, registerRemoteContextBridge, unregisterRemoteContextBridge, } from "./remote-context-bridge.js";
 function modelKey(identity) {
     return `${identity.providerId}\u0000${identity.modelId}`;
 }
@@ -104,6 +105,7 @@ const systemKnowledgeByStorageRoot = new Map();
 // conservative first-request system/tool-framing estimate until the read-only
 // system hook replaces it with a model-specific measured value.
 const UNKNOWN_SYSTEM_PROMPT_RESERVE = 32_000;
+const CALIBRATION_MIN_RATIO = 0.25;
 const calibrationPriorsByStorageRoot = new Map();
 const CALIBRATION_HISTORY_LIMIT = 8;
 /**
@@ -130,6 +132,23 @@ function switchCalibration(state, nextKey, priors) {
         ? { ratio: 1, sampleCount: 0, modelKey: nextKey }
         : { ratio: prior, sampleCount: 1, modelKey: nextKey, seeded: true };
 }
+/**
+ * Ratios learned before tool schemas and host notices were counted contain that
+ * overhead as a multiplier. Applying one on top of the counted overhead would
+ * overstate the request and could trigger a false hard cap, so start over once.
+ */
+function rebaseCalibration(state) {
+    if (state.calibrationBasis === "request")
+        return false;
+    const { ratio, modelKey: key } = state.tokenCalibration;
+    state.systemPromptTokens = Math.max(0, Math.round(state.systemPromptTokens / Math.max(ratio, 0.01)));
+    state.tokenCalibration = { ratio: 1, sampleCount: 0, ...(key ? { modelKey: key } : {}) };
+    delete state.tokenCalibrationHistory;
+    delete state.contextTokenMetrics.pendingCalibration;
+    delete state.contextTokenMetrics.deferredCalibration;
+    state.calibrationBasis = "request";
+    return true;
+}
 function sharedSystemKnowledge(storageRoot) {
     let knowledge = systemKnowledgeByStorageRoot.get(storageRoot);
     if (!knowledge) {
@@ -151,9 +170,13 @@ function sharedSystemKnowledge(storageRoot) {
 export async function CtxPlugin(_input, options) {
     const pluginOptions = extractPluginOptions(["plugin", options ?? {}]);
     const summaryWorkerOptions = validateSummaryWorker(pluginOptions.summaryWorker);
+    const monitorOptions = validateMonitor(pluginOptions.monitor);
     // Build services (tokenizer, clock, persistence, logger)
     const services = await buildServices(pluginOptions.storagePath, pluginOptions.tokenizer ?? "auto");
     const { tokenizer, tokenizerFor, persistence, logger, contentStore } = services;
+    const monitor = monitorOptions.enabled
+        ? healthMonitor(services.storageRoot, finding => logger.warn(`ctx-health: ${finding.code} in ${finding.sessionId}: ${finding.title} ${finding.detail}`))
+        : undefined;
     const contentStoreEnabled = pluginOptions.contentStore?.enabled !== false;
     // Never attach migration work to a model request or plugin setup.
     const cleanupTimer = setTimeout(() => {
@@ -303,7 +326,6 @@ export async function CtxPlugin(_input, options) {
     let controlServer;
     let controlBootstrapPath;
     let unregisterControl;
-    let unregisterBridge;
     let warnedAnthropicFallback = false;
     const defaultContextLimit = 1_000_000;
     function ownerPorts(sessionId) {
@@ -342,12 +364,15 @@ export async function CtxPlugin(_input, options) {
             owners.claim(sessionId, unregisterOwner);
             if (owners.isCurrent(unregisterOwner))
                 controlService.observe(sessionId, workspace);
+            if (rebaseCalibration(existing.state))
+                existing.config.systemPromptTokens = existing.state.systemPromptTokens;
             refreshOwnerGeneration(existing);
             if (identity)
                 syncSessionModel(existing, identity);
             return existing;
         }
         const state = loaded?.state ?? await loadOrCreateState(sessionId, persistence);
+        rebaseCalibration(state);
         const initialIdentity = identity
             ?? systemModels.get(sessionId)
             ?? identityFromModelKey(state.contextTokenMetrics.modelKey ?? state.tokenCalibration.modelKey)
@@ -447,7 +472,7 @@ export async function CtxPlugin(_input, options) {
                 logger.warn("ctx: @anthropic-ai/tokenizer unavailable; Claude token counts use calibrated char estimates");
             }
             data.state.tokenCalibration = switchCalibration(data.state, nextKey, calibrationPriors);
-            data.state.contextTokenMetrics = { modelKey: nextKey };
+            data.state.contextTokenMetrics = { modelKey: nextKey, anchoredStatus: data.state.contextTokenMetrics.anchoredStatus };
             const knownSystemPrompt = systemPrompts.get(data.state.sessionId);
             data.baseSystemPromptTokens = knownSystemPrompt !== undefined
                 ? knownSystemPrompt.reduce((sum, text) => sum + data.tokenizer.countTokens(text), 0)
@@ -462,33 +487,40 @@ export async function CtxPlugin(_input, options) {
         }
     }
     function consumePendingCalibration(data, entries) {
-        const pending = data.state.contextTokenMetrics.pendingCalibration;
-        if (!pending || pending.modelKey !== modelKey(data))
+        const metrics = data.state.contextTokenMetrics;
+        const pending = metrics.pendingCalibration;
+        const key = modelKey(data);
+        if (!pending && !metrics.deferredCalibration?.length)
             return;
-        const consumed = new Set(data.state.contextTokenMetrics.consumedCalibrationAssistantIds ?? []);
-        const matchingResponses = [...entries].reverse().filter(entry => {
-            const info = entry.info;
-            return info.role === "assistant"
-                && !consumed.has(info.id)
-                && info.parentID === pending.requestMessageId
-                && modelKey({
-                    providerId: info.providerID ?? data.providerId,
-                    modelId: info.modelID ?? data.modelId,
-                }) === pending.modelKey;
-        });
-        const completedResponses = matchingResponses.filter(entry => {
-            if (entry.info.role !== "assistant")
-                return false;
-            return entry.info.tokens.input + entry.info.tokens.cache.read + entry.info.tokens.cache.write > 0;
-        });
-        const response = completedResponses[0];
-        if (!response || response.info.role !== "assistant")
-            return;
-        const actual = response.info.tokens.input
-            + response.info.tokens.cache.read
-            + response.info.tokens.cache.write;
-        if (actual > 100 && pending.baseEstimatedTokens > 0) {
-            const sample = Math.max(0.1, Math.min(10, actual / pending.baseEstimatedTokens));
+        const consumed = new Set(metrics.consumedCalibrationAssistantIds ?? []);
+        const responses = new Map(entries.filter(isHostAssistant).map(entry => [entry.info.id, entry]));
+        const waiting = [];
+        const useUsage = (id, estimate, immediate) => {
+            if (consumed.has(id))
+                return;
+            const response = responses.get(id);
+            if (!response || response.info.role !== "assistant")
+                return;
+            const info = response.info;
+            if (modelKey({ providerId: info.providerID || data.providerId, modelId: info.modelID || data.modelId }) !== key)
+                return;
+            const actual = assistantInputUsage(response);
+            if (actual === 0) {
+                waiting.push({ responseMessageId: id, baseEstimatedTokens: estimate });
+                return;
+            }
+            consumed.add(id);
+            if (immediate)
+                metrics.lastRequestTokens = actual;
+            if (actual <= 100 || estimate <= 0)
+                return;
+            const { ratio, sampleCount } = data.state.tokenCalibration;
+            monitor?.estimate(data.state.sessionId, { expected: estimate * ratio, actual, ratio, samples: sampleCount });
+            // No tokenizer is off by this much: the host sent something other than the
+            // request this estimate describes.
+            if (actual / estimate < CALIBRATION_MIN_RATIO)
+                return;
+            const sample = Math.min(10, actual / estimate);
             const prior = data.state.tokenCalibration;
             const alpha = 0.2;
             // A seeded ratio is another session's measurement: this session's first
@@ -497,21 +529,38 @@ export async function CtxPlugin(_input, options) {
             data.state.tokenCalibration = {
                 ratio: measured ? alpha * sample + (1 - alpha) * prior.ratio : sample,
                 sampleCount: measured ? prior.sampleCount + 1 : 1,
-                modelKey: pending.modelKey,
+                modelKey: key,
             };
-            calibrationPriors.record(pending.modelKey, data.state.tokenCalibration.ratio, data.state.tokenCalibration.sampleCount, pending.baseEstimatedTokens);
+            calibrationPriors.record(key, data.state.tokenCalibration.ratio, data.state.tokenCalibration.sampleCount, estimate);
             const systemTokens = Math.ceil(data.baseSystemPromptTokens * data.state.tokenCalibration.ratio);
             data.config.systemPromptTokens = systemTokens;
             data.state.systemPromptTokens = systemTokens;
+        };
+        let responseId = pending?.responseMessageId;
+        if (responseId && !responses.has(responseId))
+            responseId = undefined;
+        if (pending?.modelKey === key && !responseId) {
+            const index = entries.findIndex(entry => entry.info.id === pending.requestMessageId);
+            for (let i = index + 1; index !== -1 && i < entries.length; i++) {
+                const entry = entries[i];
+                if (isHostUser(entry))
+                    break;
+                if (isHostAssistant(entry)) {
+                    responseId = entry.info.id;
+                    break;
+                }
+            }
         }
-        // Every nonzero provider report is authoritative for the request baseline,
-        // even when it is too small to be a useful calibration sample.
-        data.state.contextTokenMetrics.lastRequestTokens = actual;
-        data.state.contextTokenMetrics.consumedCalibrationAssistantIds = [...new Set([
-                ...(data.state.contextTokenMetrics.consumedCalibrationAssistantIds ?? []),
-                ...completedResponses.map(entry => entry.info.id),
-            ])].slice(-64);
-        delete data.state.contextTokenMetrics.pendingCalibration;
+        for (const sample of metrics.deferredCalibration ?? []) {
+            if (sample.responseMessageId !== responseId)
+                useUsage(sample.responseMessageId, sample.baseEstimatedTokens, false);
+        }
+        if (pending?.modelKey === key && responseId) {
+            useUsage(responseId, pending.baseEstimatedTokens, true);
+        }
+        metrics.consumedCalibrationAssistantIds = [...consumed].slice(-64);
+        metrics.deferredCalibration = waiting.slice(-16);
+        delete metrics.pendingCalibration;
     }
     // ── Compress tool deps ──────────────────────────────────────────────────────
     const compressToolDeps = {
@@ -671,10 +720,11 @@ export async function CtxPlugin(_input, options) {
             controlService.observe(sessionId, workspace);
         if (identity)
             syncSessionModel(data, identity);
-        consumePendingCalibration(data, entries);
         // Capture the exact host re-feed before context-manager hydrates any durable originals.
         data.rawEntries = cloneHostEntries(entries);
         advanceTurnBasis(data.rawEntries, data.state);
+        consumePendingCalibration(data, data.rawEntries);
+        const request = requestPlacement(data.rawEntries, data.state) ?? null;
         if (contentStoreEnabled) {
             const composed = composeRecoveryEntries(entries, data.importedSeed);
             const hydrated = await hydrateRestoredBlockEntries(composed, data.state, contentStore, logger);
@@ -726,12 +776,15 @@ export async function CtxPlugin(_input, options) {
             config: data.config,
             nowMs: Date.now(),
             injectContextStatus: true,
+            request,
             deferSilentEmergency,
         }, {
             tokenizer: data.tokenizer,
             workspaceDir: resolveWorkspaceDir(sessionId),
             telemetry: event => previewEvents.push(event),
         });
+        if (pipelineResult.state.hardCapDroppedIds.size > data.state.hardCapDroppedIds.size)
+            monitor?.cut(sessionId);
         let emergencyCommitted = false;
         if (pipelineResult.emergencyRequests.length > 0) {
             try {
@@ -739,6 +792,7 @@ export async function CtxPlugin(_input, options) {
             }
             catch (err) {
                 logger.warn("ctx: emergency conversion failed; delivering visible gaps and retrying next request", err);
+                monitor?.failure(sessionId, "failed-archive");
             }
         }
         if (emergencyCommitted) {
@@ -746,7 +800,7 @@ export async function CtxPlugin(_input, options) {
             // (including tool masks and temporary bare-drop decisions) was discarded.
             pipelineResult = runPipeline({
                 messages: neutralMessages, state: data.state, config: data.config,
-                nowMs: Date.now(), injectContextStatus: true, deferSilentEmergency,
+                nowMs: Date.now(), injectContextStatus: true, request, deferSilentEmergency,
             }, { tokenizer: data.tokenizer, workspaceDir: resolveWorkspaceDir(sessionId), telemetry });
         }
         else {
@@ -788,12 +842,6 @@ export async function CtxPlugin(_input, options) {
         else if (!data.config.automation.modelCompression) {
             data.pendingCompressRequests = [];
         }
-        // Deliver the nudge through the messages channel (the system.transform hook
-        // is a deliberate no-op here — injecting into the dynamic system prompt caused
-        // empty assistant responses in live smoke tests). The nudge is appended to the
-        // latest user message; hosts re-feed original history each turn so it does not
-        // accumulate.
-        const deliveredMessages = safePipelineMessages;
         // Apply mutations back to the output entries.
         // IMPORTANT: mutate the array IN PLACE so that opencode's hook contract is
         // satisfied on all versions. Reassigning `output.messages = newArray` is a
@@ -801,7 +849,7 @@ export async function CtxPlugin(_input, options) {
         // original array reference. Splicing the original array to contain exactly
         // the mutated entries works on all versions. We also keep the assignment for
         // newer versions that do read the property.
-        const mutatedEntries = applyNeutral(output.messages, deliveredMessages);
+        const mutatedEntries = applyNeutral(output.messages, safePipelineMessages);
         // Anthropic rejects tool_use without a matching tool_result. Cross-provider
         // history (e.g. OpenAI tool parts re-fed to Claude) carries foreign item
         // metadata that makes the adapter drop the tool_result, so strip it here.
@@ -815,12 +863,13 @@ export async function CtxPlugin(_input, options) {
         data.state = pipelineResult.state;
         data.projectedEntries = cloneHostEntries(providerSafeEntries);
         data.updatedAt = Date.now();
-        const request = [...mutatedEntries].reverse().find(entry => entry.info.role === "user");
+        monitor?.decisions(sessionId, decisionStamp(data.state));
         if (request) {
             data.state.contextTokenMetrics.pendingCalibration = {
                 modelKey: modelKey(data),
-                requestMessageId: request.info.id,
-                baseEstimatedTokens: estimateContextTokens(toNeutral(mutatedEntries, data.state), data.tokenizer) + data.baseSystemPromptTokens,
+                requestMessageId: request.id,
+                responseMessageId: data.state.turnBasis?.pendingAssistantId,
+                baseEstimatedTokens: estimateContextTokens(toNeutral(providerSafeEntries, data.state), data.tokenizer) + data.baseSystemPromptTokens,
             };
         }
         // Persist before releasing the per-session coordinator. This prevents a
@@ -846,6 +895,22 @@ export async function CtxPlugin(_input, options) {
         }
         catch (err) {
             logger.warn("ctx: failed to persist state after transform", err);
+            monitor?.failure(sessionId, "unsaved-state");
+        }
+        if (monitor?.archiveCheckDue(sessionId))
+            void checkArchives(data);
+    }
+    /** Tell the monitor how many archives of active blocks are gone. Never throws. */
+    async function checkArchives(data) {
+        try {
+            const refs = [...data.state.blockRegistry.values()]
+                .filter(block => block.active ?? !block.consumed)
+                .flatMap(block => [block.durableSourceRef, block.durableSummaryRef])
+                .filter((ref) => typeof ref === "string");
+            monitor?.archives(data.state.sessionId, refs.length, (await contentStore.missingBlobs(refs)).length);
+        }
+        catch (err) {
+            logger.debug(`ctx: archive check skipped: ${String(err)}`);
         }
     }
     /**
@@ -855,7 +920,7 @@ export async function CtxPlugin(_input, options) {
      * second context-management instruction into this app's dynamic system prompt
      * caused empty assistant responses in live Docker smoke tests (see git history
      * + AGENTS.md). Nudges are delivered through the messages channel instead
-     * (see appendNudgeToLastUser in onMessagesTransform).
+     * (see request placement in onMessagesTransform).
      *
       * It caches the session's model context limit and measures the system-prompt
       * token count so the budget stage can subtract it (UPGRADES §7). These
@@ -914,7 +979,7 @@ export async function CtxPlugin(_input, options) {
                 data.config.systemPromptTokens = systemPromptTokens;
                 data.state.systemPromptTokens = systemPromptTokens;
                 const pending = data.state.contextTokenMetrics.pendingCalibration;
-                if (pending?.modelKey === modelKey(data) && data.projectedEntries.length > 0) {
+                if (!input.ctxBeforeMessages && pending?.modelKey === modelKey(data) && data.projectedEntries.length > 0) {
                     pending.baseEstimatedTokens = estimateContextTokens(toNeutral(data.projectedEntries, data.state), data.tokenizer)
                         + data.baseSystemPromptTokens;
                 }
@@ -952,7 +1017,6 @@ export async function CtxPlugin(_input, options) {
                 // The verified V1 event carries the exact project directory. Token and
                 // bridge identity checks keep a stale factory from removing its reload.
                 const retired = owners.retire(unregisterOwner);
-                unregisterBridge?.();
                 unregisterOwner();
                 const releaseControl = unregisterControl;
                 unregisterControl = undefined;
@@ -1011,6 +1075,7 @@ export async function CtxPlugin(_input, options) {
             "ctx-decompress": { description: "Restore a compression block", template: "$ARGUMENTS" },
             "ctx-recompress": { description: "Re-apply a restored compression block", template: "$ARGUMENTS" },
             "ctx-stats": { description: "Show context savings", template: "Show context statistics" },
+            "ctx-health": { description: "Show possible problems the plugin noticed in itself", template: "Show context manager health" },
             "ctx-ui": { description: "Open the local context control plane", template: "Show the context control URL" },
             "ctx-export": { description: "Export portable context to .ctx/context.json or a project-relative path", template: "Export portable context" },
             "ctx-import": { description: "Import a portable context file into this new chat", template: "Import portable context" },
@@ -1349,6 +1414,7 @@ export async function CtxPlugin(_input, options) {
      *   /ctx-compress    — prompt the model to compress the stable range
      *   /ctx-decompress  — restore a compressed block (defaults to the latest)
      *   /ctx-stats       — report cumulative token savings for the session
+     *   /ctx-health      — report possible plugin bugs noticed since startup
      */
     async function onCommandExecuteBefore(input, output) {
         const { command, sessionID } = input;
@@ -1358,6 +1424,7 @@ export async function CtxPlugin(_input, options) {
             command !== "ctx-decompress" &&
             command !== "ctx-recompress" &&
             command !== "ctx-stats" &&
+            command !== "ctx-health" &&
             command !== "ctx-ui" &&
             command !== "ctx-export" &&
             command !== "ctx-import") {
@@ -1408,6 +1475,13 @@ export async function CtxPlugin(_input, options) {
             // model after this local-only side effect. opencode has no "silent
             // command" hook, so throwing is the only way to skip the prompt loop.
             throw new Error("ctx-ui: opened the local dashboard; no model response required");
+        }
+        if (command === "ctx-health") {
+            const live = sessions.get(sessionID);
+            if (monitor && live)
+                await checkArchives(live);
+            setCommandParts(output, sessionID, "ctx-cmd-health", monitor?.report(sessionID) ?? "ctx-health: monitoring is turned off (ctx.monitor.enabled is false).");
+            return;
         }
         const data = await loadControlSession(sessionID);
         if (!data) {
@@ -1491,12 +1565,16 @@ export async function CtxPlugin(_input, options) {
                 const exportConfig = { ...data.config, contextTiers: { ...data.config.contextTiers, enabled: false } };
                 const projectedEntries = rebuildProjectedEntries(recovery.entries, state, exportConfig, effectiveSessionTokenizer(data));
                 const orderingState = cloneCoreState(state);
+                const imageAnchors = new Set([...state.blockRegistry.values()]
+                    .filter(block => block.active && block.imageDescriptions).map(block => block.anchorMessageId));
                 for (const id of orderingState.manualOverrides.keys()) {
-                    if (id.startsWith("__summary_"))
+                    if (id.startsWith("__summary_") || imageAnchors.has(id)) {
                         orderingState.manualOverrides.delete(id);
+                    }
                 }
                 const orderingEntries = rebuildProjectedEntries(recovery.entries, orderingState, exportConfig, effectiveSessionTokenizer(data));
-                const bundle = await collectHandoff({ state, projectedEntries, orderingEntries, importedSeed: data.importedSeed }, contentStore, localHandoffResourceReader(host.projectRoot, {
+                const normalizePart = _input?.normalizeHandoffPart;
+                const bundle = await collectHandoff({ state, projectedEntries, orderingEntries, importedSeed: data.importedSeed, normalizePart }, contentStore, localHandoffResourceReader(host.projectRoot, {
                     offloadRoots: [resolveOffloadSessionDir(sessionID), join(services.storageRoot, "ctx-import-resources"),
                         join(process.env.XDG_DATA_HOME ?? join(process.env.HOME ?? process.env.USERPROFILE ?? "", ".local", "share"), "opencode", "tool-output"),
                         ...[...state.messageIndex.values()].flatMap(item => item.offloadPath ? [dirname(item.offloadPath)] : []),
@@ -1544,154 +1622,6 @@ export async function CtxPlugin(_input, options) {
             setCommandParts(output, sessionID, "ctx-cmd-handoff-error", committed
                 ? `${command}: import committed, but refreshing its presentation failed; restart to reload the durable seed.`
                 : `${command}: ${error instanceof Error ? error.message : "handoff failed"}`);
-        }
-    }
-    async function captureRemoteContext(host, allowedDirectories, request) {
-        if (isSummaryWorkerSession(request.sessionId))
-            throw new Error("summary worker context is not exportable");
-        if (typeof request.sessionId !== "string" || !request.sessionId.trim()) {
-            throw new Error("remote context sessionId must be a non-empty string");
-        }
-        const directory = normalizeRemoteContextDirectory(request.directory);
-        if (!allowedDirectories.has(directory)) {
-            throw new Error(`remote context directory does not belong to this plugin bridge: ${directory}`);
-        }
-        const selectionRequest = validateRemoteSelectionRequest(request.context);
-        if (selectionRequest.mode === "none") {
-            const bytes = encodeBundle({ sequence: [], roots: [], records: {}, blobs: {} });
-            const bundle = decodeBundle(bytes);
-            return {
-                bytes,
-                sessionId: request.sessionId,
-                directory,
-                bundleDigest: bundle.sha256,
-                selection: { mode: "none", messageCount: 0, blockCount: 0, recoverableBlockCount: 0, summaryOnlyBlockCount: 0 },
-            };
-        }
-        if (!contentStoreEnabled)
-            throw new Error("remote context capture requires durable content storage");
-        return cache.run(request.sessionId, async () => {
-            // The host read is deliberately allowed while the chat is busy. It is
-            // bounded/read-only, then cut immediately before this remote_submit call.
-            const fresh = cloneHostEntries(await host.readHistory(request.sessionId));
-            const safeFreshHistory = sanitizeRemoteCaptureHistory(fresh, request.messageId, request.callId);
-            const live = sessions.get(request.sessionId);
-            const persisted = live ? undefined : await persistence.load(request.sessionId);
-            const persistedHistory = live ? undefined : await contentStore.loadSessionHistory(request.sessionId);
-            const state = cloneCoreState(live?.state ?? persisted ?? createInitialState(request.sessionId));
-            if (state.sessionId !== request.sessionId)
-                throw new Error("remote context state belongs to another session");
-            const stableRefs = new Map(state.messageIds.byRef);
-            const safeHistory = request.messageId === undefined && request.callId === undefined
-                ? mergeStoredCaptureHistory(live?.rawEntries ?? [], safeFreshHistory)
-                : safeFreshHistory;
-            const identity = modelIdentityFromEntries(safeHistory)
-                ?? (live ? { providerId: live.providerId, modelId: live.modelId } : undefined)
-                ?? identityFromModelKey(state.contextTokenMetrics.modelKey ?? state.tokenCalibration.modelKey)
-                ?? { providerId: "opencode-go", modelId: "deepseek-v4-flash" };
-            const config = live?.config ?? sessionConfig(request.sessionId, state.modelContextLimit > 0 ? state.modelContextLimit : defaultContextLimit, identity.providerId, identity.modelId, state.runtimeConfig);
-            const baseTokenizer = live?.tokenizer ?? sessionTokenizer(request.sessionId, identity.providerId, identity.modelId);
-            const captureTokenizer = state.tokenCalibration.sampleCount > 0
-                && Math.abs(state.tokenCalibration.ratio - 1) > 0.01
-                ? new CalibratedTokenizer(baseTokenizer, state.tokenCalibration.ratio)
-                : baseTokenizer;
-            let importedSeed = live?.importedSeed;
-            if (!importedSeed && state.importedContext && selectionRequest.mode === "full") {
-                importedSeed = await loadImportedSeed(state, contentStore, services.storageRoot, { readOnly: true });
-            }
-            const initialHistory = selectionRequest.mode === "selected" && persistedHistory
-                ? mergeProjectedCaptureHistory(persistedHistory.projectedEntries, safeHistory)
-                : safeHistory;
-            let recovery = composeRecoveryEntries(initialHistory, importedSeed);
-            const allMessages = selectionRequest.mode === "full";
-            if (allMessages) {
-                recovery = (await hydrateRestoredBlockEntries(recovery, state, contentStore, logger)).entries;
-            }
-            const exportConfig = { ...config, contextTiers: { ...config.contextTiers, enabled: false } };
-            let projectedEntries = rebuildProjectedEntries(recovery, state, exportConfig, captureTokenizer);
-            let orderingState = cloneCoreState(state);
-            for (const id of orderingState.manualOverrides.keys()) {
-                if (id.startsWith("__summary_"))
-                    orderingState.manualOverrides.delete(id);
-            }
-            let orderingEntries = rebuildProjectedEntries(recovery, orderingState, exportConfig, captureTokenizer);
-            let selectedMessageIds;
-            let selectedRootIds;
-            if (selectionRequest.mode === "selected") {
-                const visibleEntries = live?.projectedEntries ?? persistedHistory?.projectedEntries
-                    ?? rebuildProjectedEntries(recovery, cloneCoreState(state), config, captureTokenizer);
-                const selected = resolveRemoteContextSelection(selectionRequest, state, stableRefs, visibleEntries, projectedEntries, orderingEntries);
-                selectedMessageIds = selected.messageIds;
-                selectedRootIds = selected.rootIds;
-                if (!importedSeed && state.importedContext) {
-                    importedSeed = await loadImportedSeed(state, contentStore, services.storageRoot, {
-                        readOnly: true,
-                        messageIds: selected.rawMessageIds,
-                        blockIds: selected.rootIds,
-                        includeRecovery: selectionRequest.includeRecovery,
-                    });
-                }
-                const selectedStored = visibleEntries.filter(entry => !entry.info.id.startsWith("__summary_")
-                    && selected.rawMessageIds.has(rawProjectionMessageId(entry.info.id)));
-                recovery = composeRecoveryEntries(mergeProjectedCaptureHistory(selectedStored, safeHistory), importedSeed);
-                // Restored roots are HOT. Read only a restored archive that contributes
-                // an explicitly selected message; active selected roots are loaded later
-                // by collectHandoff and no unrelated active source is visited.
-                const hydrated = await hydrateRestoredBlockEntries(recovery, state, contentStore, logger, new Set([...selected.rawMessageIds]));
-                recovery = hydrated.entries;
-                projectedEntries = rebuildProjectedEntries(recovery, state, exportConfig, captureTokenizer);
-                orderingState = cloneCoreState(state);
-                for (const id of orderingState.manualOverrides.keys()) {
-                    if (id.startsWith("__summary_"))
-                        orderingState.manualOverrides.delete(id);
-                }
-                orderingEntries = rebuildProjectedEntries(recovery, orderingState, exportConfig, captureTokenizer);
-                selectedMessageIds = new Set([...selected.rawMessageIds].map(rawId => projectedEntryForRaw(projectedEntries, rawId)?.info.id
-                    ?? (() => { throw new Error(`selected message is no longer projected: ${rawId}`); })()));
-            }
-            const bundle = await collectHandoff({ state, projectedEntries, orderingEntries, importedSeed }, contentStore, localHandoffResourceReader(host.projectRoot, {
-                offloadRoots: [resolveOffloadSessionDir(request.sessionId), join(services.storageRoot, "ctx-import-resources"),
-                    join(process.env.XDG_DATA_HOME ?? join(process.env.HOME ?? process.env.USERPROFILE ?? "", ".local", "share"), "opencode", "tool-output"),
-                    ...[...state.messageIndex.values()].flatMap(item => item.offloadPath ? [dirname(item.offloadPath)] : []),
-                ],
-            }), {
-                messageIds: selectedMessageIds,
-                rootIds: selectedRootIds,
-                includeRecovery: selectionRequest.includeRecovery,
-            });
-            const bytes = encodeBundle(bundle.payload);
-            const recoverableBlockCount = bundle.payload.roots.filter(root => root.recoverable).length;
-            return {
-                bytes,
-                sessionId: request.sessionId,
-                directory,
-                bundleDigest: bundle.sha256,
-                selection: {
-                    mode: selectionRequest.mode,
-                    messageCount: bundle.payload.sequence.filter(node => node.type === "hot").length,
-                    blockCount: bundle.payload.roots.length,
-                    recoverableBlockCount,
-                    summaryOnlyBlockCount: bundle.payload.roots.length - recoverableBlockCount,
-                },
-            };
-        });
-    }
-    const remoteBridgeDirectories = pluginContextDirectories(_input);
-    if (remoteBridgeDirectories.length > 0) {
-        try {
-            const host = createHandoffHostReader(_input);
-            const allowedDirectories = new Set();
-            const bridge = {
-                version: 1,
-                capture: request => captureRemoteContext(host, allowedDirectories, request),
-            };
-            for (const directory of registerRemoteContextBridge(remoteBridgeDirectories, bridge, pluginContextOwnerToken(_input))) {
-                allowedDirectories.add(directory);
-            }
-            unregisterBridge = () => unregisterRemoteContextBridge(allowedDirectories, bridge);
-        }
-        catch (err) {
-            logger.warn("ctx: remote context bridge unavailable for this plugin instance", err);
         }
     }
     if (pluginOptions.controlServer?.enabled) {
@@ -1779,16 +1709,17 @@ function resolveWorkspaceDir(_sessionId) {
 function resolveOffloadSessionDir(sessionId) {
     return join(resolveWorkspaceDir(sessionId), ".ctx-offload", safePathSegment(sessionId));
 }
-async function hydrateRestoredBlockEntries(entries, state, store, logger, onlyMessageIds) {
-    const restored = [...state.blockRegistry.values()].filter(block => block.deactivatedByUser && !block.active && block.durableSourceRef
-        && (onlyMessageIds === undefined
-            || (block.effectiveMessageIds ?? block.sourceMessageIds ?? []).some(id => onlyMessageIds.has(id))));
+async function hydrateRestoredBlockEntries(entries, state, store, logger) {
+    const restored = [...state.blockRegistry.values()].filter(block => block.durableSourceRef && ((block.deactivatedByUser && !block.active)
+        || (block.imageDescriptions && block.active && !block.consumed)));
     if (restored.length === 0)
         return { entries, graphChanged: false };
     const byId = new Map(entries.map(entry => [entry.info.id, entry]));
     let changed = false;
     let graphChanged = false;
     for (const block of restored) {
+        if (block.imageDescriptions && block.active && byId.has(block.anchorMessageId))
+            continue;
         try {
             const archived = await loadCompressionSource(store, block.durableSourceRef, state.sessionId, block.blockId, block.effectiveMessageIds ?? block.sourceMessageIds ?? []);
             for (const entry of archived) {
@@ -1800,7 +1731,7 @@ async function hydrateRestoredBlockEntries(entries, state, store, logger, onlyMe
         }
         catch (err) {
             logger.warn(`ctx: failed to hydrate restored block ${block.blockId}`, err);
-            const fallback = activateCompressionBlock(state, block.blockId);
+            const fallback = !block.active && activateCompressionBlock(state, block.blockId);
             if (fallback) {
                 Object.assign(state, fallback.state);
                 graphChanged = true;
@@ -2238,281 +2169,5 @@ function pluginContextDirectory(input) {
     const directory = input.directory;
     return typeof directory === "string" && directory.trim() && isAbsolute(directory)
         ? normalize(resolve(directory)) : undefined;
-}
-function pluginContextOwnerToken(input) {
-    if (!input || typeof input !== "object" || Array.isArray(input))
-        return "";
-    const record = input;
-    const normalized = (value) => typeof value === "string" && value.trim() && isAbsolute(value)
-        ? normalize(resolve(value))
-        : null;
-    return JSON.stringify({
-        directory: normalized(record.directory),
-        worktree: normalized(record.worktree),
-    });
-}
-function validateRemoteSelectionRequest(value) {
-    if (value === undefined)
-        return { mode: "full", includeRecovery: true };
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-        throw new Error("remote context selection must be an object");
-    }
-    if (value.mode !== "full" && value.mode !== "selected" && value.mode !== "none") {
-        throw new Error("remote context mode must be full, selected, or none");
-    }
-    if (value.includeRecovery !== undefined && typeof value.includeRecovery !== "boolean") {
-        throw new Error("remote context includeRecovery must be boolean");
-    }
-    const strings = (items, name) => {
-        if (items === undefined)
-            return undefined;
-        if (!Array.isArray(items) || items.some(item => typeof item !== "string" || !item.trim())) {
-            throw new Error(`remote context ${name} must contain non-empty strings`);
-        }
-        if (items.length > 10_000)
-            throw new Error(`remote context ${name} exceeds limit`);
-        return items;
-    };
-    const messageRefs = strings(value.messageRefs, "messageRefs");
-    const blockIds = strings(value.blockIds, "blockIds");
-    let ranges;
-    if (value.ranges !== undefined) {
-        if (!Array.isArray(value.ranges) || value.ranges.length > 10_000) {
-            throw new Error("remote context ranges must be a bounded array");
-        }
-        ranges = value.ranges.map((range, index) => {
-            if (!range || typeof range !== "object" || Array.isArray(range)
-                || typeof range.startId !== "string" || !range.startId.trim()
-                || typeof range.endId !== "string" || !range.endId.trim()) {
-                throw new Error(`remote context range ${index} requires non-empty startId and endId`);
-            }
-            return { startId: range.startId, endId: range.endId };
-        });
-    }
-    if (value.mode !== "selected" && ((messageRefs?.length ?? 0) + (blockIds?.length ?? 0) + (ranges?.length ?? 0) > 0)) {
-        throw new Error(`remote context ${value.mode} mode cannot include selectors`);
-    }
-    if (value.mode === "selected" && (messageRefs?.length ?? 0) + (blockIds?.length ?? 0) + (ranges?.length ?? 0) === 0) {
-        throw new Error("remote context selected mode requires at least one selector");
-    }
-    return { mode: value.mode, messageRefs, blockIds, ranges, includeRecovery: value.includeRecovery !== false };
-}
-function sanitizeRemoteCaptureHistory(entries, requestedMessageId, requestedCallId) {
-    if (requestedMessageId !== undefined && (!requestedMessageId.trim())) {
-        throw new Error("remote context messageId must be a non-empty string");
-    }
-    if (requestedCallId !== undefined && (!requestedCallId.trim())) {
-        throw new Error("remote context callId must be a non-empty string");
-    }
-    let boundaryMessage = -1;
-    let boundaryPart = -1;
-    if (requestedCallId) {
-        const matches = [];
-        for (let message = 0; message < entries.length; message++) {
-            for (let part = 0; part < entries[message].parts.length; part++) {
-                const candidate = entries[message].parts[part];
-                if (candidate.type === "tool" && candidate.callID === requestedCallId) {
-                    matches.push({ message, part });
-                }
-            }
-        }
-        if (matches.length !== 1)
-            throw new Error(`remote context callId was ${matches.length ? "ambiguous" : "not found"}: ${requestedCallId}`);
-        boundaryMessage = matches[0].message;
-        boundaryPart = matches[0].part;
-        const target = entries[boundaryMessage].parts[boundaryPart];
-        if (!isRemoteSubmitTool(target.tool) || !["pending", "running"].includes(target.state?.status ?? "")) {
-            throw new Error(`remote context callId is not the active remote_submit invocation: ${requestedCallId}`);
-        }
-        if (requestedMessageId && entries[boundaryMessage].info.id !== requestedMessageId) {
-            throw new Error("remote context messageId and callId belong to different messages");
-        }
-    }
-    else if (requestedMessageId) {
-        boundaryMessage = entries.findIndex(entry => entry.info.id === requestedMessageId);
-        if (boundaryMessage < 0)
-            throw new Error(`remote context messageId not found: ${requestedMessageId}`);
-        boundaryPart = entries[boundaryMessage].parts.findIndex(part => part.type === "tool" && isRemoteSubmitTool(part.tool)
-            && ["pending", "running"].includes(part.state?.status ?? ""));
-        if (boundaryPart < 0) {
-            // Without a call ID there is no safe part-level boundary. Exclude the
-            // invoking assistant rather than risk feeding its self-referential input.
-            boundaryPart = 0;
-        }
-    }
-    else {
-        for (let message = entries.length - 1; message >= 0 && boundaryMessage < 0; message--) {
-            const part = entries[message].parts.findIndex(candidate => candidate.type === "tool" && isRemoteSubmitTool(candidate.tool)
-                && ["pending", "running"].includes(candidate.state?.status ?? ""));
-            if (part >= 0) {
-                boundaryMessage = message;
-                boundaryPart = part;
-            }
-        }
-    }
-    if (boundaryMessage >= 0) {
-        const result = cloneHostEntries(entries.slice(0, boundaryMessage));
-        const prefix = cloneHostEntries([entries[boundaryMessage]])[0];
-        prefix.parts = prefix.parts.slice(0, boundaryPart);
-        if (prefix.parts.some(part => captureVisiblePart(part)))
-            result.push(prefix);
-        return result;
-    }
-    // Older tool hosts may omit message/call identity. Keep the exact completed
-    // transcript and safe completed prefixes of an in-flight assistant, but never
-    // include pending/running tool inputs or anything that follows them.
-    const result = [];
-    for (const source of entries) {
-        if (source.info.role === "user" || isCompletedAssistant(source)) {
-            result.push(cloneHostEntries([source])[0]);
-            continue;
-        }
-        const copy = cloneHostEntries([source])[0];
-        const unsafe = copy.parts.findIndex(part => part.type === "tool"
-            && ["pending", "running"].includes(part.state?.status ?? ""));
-        copy.parts = unsafe < 0 ? [] : copy.parts.slice(0, unsafe);
-        if (copy.parts.some(part => captureVisiblePart(part)))
-            result.push(copy);
-    }
-    return result;
-}
-function mergeStoredCaptureHistory(stored, fresh) {
-    if (stored.length === 0)
-        return fresh;
-    const freshById = new Map(fresh.map(entry => [entry.info.id, entry]));
-    const result = stored.map(entry => cloneHostEntries([freshById.get(entry.info.id) ?? entry])[0]);
-    const included = new Set(result.map(entry => entry.info.id));
-    const userIds = new Set(stored.filter(entry => entry.info.role === "user").map(entry => entry.info.id));
-    for (const entry of fresh) {
-        if (included.has(entry.info.id))
-            continue;
-        // With no invocation identity, do not cross into a later user turn that was
-        // never in the exact stored request. A newly persisted assistant child of a
-        // stored user is safe and may contain completed tool output worth carrying.
-        if (entry.info.role !== "assistant" || !userIds.has(entry.info.parentID))
-            continue;
-        result.push(cloneHostEntries([entry])[0]);
-        included.add(entry.info.id);
-    }
-    return result.sort((left, right) => left.info.time.created - right.info.time.created || left.info.id.localeCompare(right.info.id));
-}
-function mergeProjectedCaptureHistory(stored, fresh) {
-    const byId = new Map();
-    for (const entry of stored)
-        byId.set(entry.info.id, cloneHostEntries([entry])[0]);
-    for (const entry of fresh)
-        byId.set(entry.info.id, cloneHostEntries([entry])[0]);
-    return [...byId.values()].sort((left, right) => left.info.time.created - right.info.time.created || left.info.id.localeCompare(right.info.id));
-}
-function isRemoteSubmitTool(tool) {
-    if (!tool)
-        return false;
-    return tool.toLowerCase().split(/[.:/]/).at(-1) === "remote_submit";
-}
-function isCompletedAssistant(entry) {
-    return entry.info.role === "assistant"
-        && (entry.info.error !== undefined
-            || (typeof entry.info.finish === "string" && entry.info.finish.length > 0)
-            || Number.isFinite(entry.info.time.completed));
-}
-function captureVisiblePart(part) {
-    if ((part.type === "text" || part.type === "reasoning") && typeof part.text === "string") {
-        return Boolean(part.text.trim());
-    }
-    if (part.type === "tool") {
-        return ["completed", "error"].includes(part.state?.status ?? "");
-    }
-    return part.type === "file";
-}
-function resolveRemoteContextSelection(request, state, stableRefs, visibleEntries, projectedEntries, orderingEntries) {
-    const activeRoots = new Set([...state.blockRegistry.values()]
-        .filter(block => (block.active ?? !block.consumed) && !block.consumed)
-        .map(block => block.blockId));
-    const rootIds = new Set();
-    for (const id of request.blockIds ?? []) {
-        if (!activeRoots.has(id))
-            throw new Error(`remote context block is not an active root: ${id}`);
-        rootIds.add(id);
-    }
-    const visibleByRaw = new Map();
-    for (const entry of visibleEntries) {
-        if (entry.info.id.startsWith("__summary_"))
-            continue;
-        visibleByRaw.set(rawProjectionMessageId(entry.info.id), entry);
-    }
-    const projectedByRaw = new Map();
-    for (const entry of projectedEntries) {
-        if (entry.info.id.startsWith("__summary_"))
-            continue;
-        projectedByRaw.set(rawProjectionMessageId(entry.info.id), entry);
-    }
-    const rawForRef = (ref) => {
-        const rawId = stableRefs.get(ref);
-        if (!rawId)
-            throw new Error(`remote context message ref is stale or unknown: ${ref}`);
-        if (!visibleByRaw.has(rawId))
-            throw new Error(`remote context message ref is not currently visible: ${ref}`);
-        if (!projectedByRaw.has(rawId))
-            throw new Error(`remote context message ref is unavailable in safe history: ${ref}`);
-        return rawId;
-    };
-    const rawMessageIds = new Set();
-    for (const ref of request.messageRefs ?? [])
-        rawMessageIds.add(rawForRef(ref));
-    const nodes = [];
-    const emittedHot = new Set();
-    const emittedRoots = new Set();
-    const append = (entry) => {
-        if (entry.info.id === "__summary___ctx_cold_catalog")
-            return;
-        if (entry.info.id.startsWith("__summary_")) {
-            const rootId = entry.info.id.slice("__summary_".length);
-            if (activeRoots.has(rootId) && !emittedRoots.has(rootId)) {
-                emittedRoots.add(rootId);
-                nodes.push({ type: "root", rootId });
-            }
-            return;
-        }
-        const rawId = rawProjectionMessageId(entry.info.id);
-        const projected = projectedByRaw.get(rawId);
-        if (projected && !emittedHot.has(rawId)) {
-            emittedHot.add(rawId);
-            nodes.push({ type: "hot", rawId });
-        }
-    };
-    for (const entry of orderingEntries)
-        append(entry);
-    for (const entry of projectedEntries)
-        append(entry);
-    const nodeIndex = (rawId) => nodes.findIndex(node => node.type === "hot" && node.rawId === rawId);
-    for (const range of request.ranges ?? []) {
-        const startRaw = rawForRef(range.startId);
-        const endRaw = rawForRef(range.endId);
-        const start = nodeIndex(startRaw);
-        const end = nodeIndex(endRaw);
-        if (start < 0 || end < 0)
-            throw new Error(`remote context range endpoint is unavailable: ${range.startId}..${range.endId}`);
-        if (start > end)
-            throw new Error(`remote context range is reversed: ${range.startId}..${range.endId}`);
-        for (const node of nodes.slice(start, end + 1)) {
-            if (node.type === "hot")
-                rawMessageIds.add(node.rawId);
-            else
-                rootIds.add(node.rootId);
-        }
-    }
-    const messageIds = new Set();
-    for (const rawId of rawMessageIds)
-        messageIds.add(projectedByRaw.get(rawId).info.id);
-    if (messageIds.size + rootIds.size === 0)
-        throw new Error("remote context selection resolved to no visible context");
-    return { messageIds, rawMessageIds, rootIds };
-}
-function rawProjectionMessageId(messageId) {
-    return messageId.startsWith("__manual_") ? messageId.slice("__manual_".length) : messageId;
-}
-function projectedEntryForRaw(entries, rawId) {
-    return entries.find(entry => !entry.info.id.startsWith("__summary_")
-        && rawProjectionMessageId(entry.info.id) === rawId);
 }
 //# sourceMappingURL=plugin.js.map

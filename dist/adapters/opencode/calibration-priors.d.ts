@@ -4,15 +4,14 @@ export interface CalibrationPrior {
     baseTokens: number;
     updatedAt: number;
 }
-/** Below this size, unmeasured fixed overhead (tool schemas, framing) dominates the ratio. */
+/** Below this size, unmeasured framing still distorts the ratio. */
 export declare const PRIOR_MIN_BASE_TOKENS = 100000;
 export declare const PRIOR_MIN_SAMPLES = 3;
 export declare function calibrationPriorsFile(storageRoot: string): string;
 /**
- * The ratio falls toward the tokenizer mismatch as a request grows, because the
- * unmeasured fixed overhead shrinks relative to it. Keeping the measurement taken
- * at the largest request therefore keeps the least inflated value, and a prior
- * applied to another large session errs low rather than high.
+ * Estimates count the whole request, so the ratio is the tokenizer mismatch and
+ * does not depend on request size. The newest measurement wins, which also lets
+ * a wrong value correct itself.
  */
 export declare class CalibrationPriors {
     private readonly file;

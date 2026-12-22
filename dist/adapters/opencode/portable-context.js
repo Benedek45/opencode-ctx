@@ -2,6 +2,8 @@
 // Self-contained, host-neutral handoff format with strict validation.
 import { Buffer } from "node:buffer";
 import { createHash, timingSafeEqual } from "node:crypto";
+import { imageDescriptionText } from "../../core/compress/images.js";
+import { isImageMime } from "./image-parts.js";
 export const PORTABLE_LIMITS = Object.freeze({
     maxFileBytes: 64 * 1024 * 1024,
     maxDecodedBytes: 64 * 1024 * 1024,
@@ -366,8 +368,9 @@ export function createBundle(payload, limits) {
     return createBundleWithLimits(payload, normalizeLimits(limits));
 }
 function createBundleWithLimits(payload, resolved) {
-    validatePayload(payload, resolved);
-    const unsigned = { format: "ctx-context", version: 1, mode: "handoff", payload };
+    const version = Array.isArray(payload?.roots) && payload.roots.some(root => root?.imageDescriptions !== undefined) ? 2 : 1;
+    validatePayload(payload, resolved, version);
+    const unsigned = { format: "ctx-context", version, mode: "handoff", payload };
     const metrics = canonicalMetrics(unsigned, resolved.maxDepth, resolved.maxFileBytes);
     if (metrics.byteLength + ENVELOPE_DIGEST_FIELD_BYTES > resolved.maxFileBytes) {
         fail(`bundle exceeds maxFileBytes (${metrics.byteLength + ENVELOPE_DIGEST_FIELD_BYTES} > ${resolved.maxFileBytes})`);
@@ -415,11 +418,11 @@ export function validateBundle(value, limits) {
 function validateBundleWithLimits(parsed, resolved) {
     const envelope = asObject(parsed, "envelope");
     assertExactKeys(envelope, ["format", "version", "mode", "payload", "sha256"], ["format", "version", "mode", "payload", "sha256"], "envelope");
-    if (envelope.format !== "ctx-context" || envelope.version !== 1 || envelope.mode !== "handoff") {
+    if (envelope.format !== "ctx-context" || (envelope.version !== 1 && envelope.version !== 2) || envelope.mode !== "handoff") {
         fail("unsupported envelope format, version, or mode");
     }
     const digest = requireDigest(envelope.sha256, "envelope.sha256");
-    validatePayload(envelope.payload, resolved);
+    validatePayload(envelope.payload, resolved, envelope.version);
     const metrics = canonicalMetrics({
         format: envelope.format,
         version: envelope.version,
@@ -433,7 +436,7 @@ function validateBundleWithLimits(parsed, resolved) {
         fail("envelope checksum mismatch");
     return envelope;
 }
-function validatePayload(value, limits) {
+function validatePayload(value, limits, version) {
     const payload = asObject(value, "payload");
     assertExactKeys(payload, ["sequence", "roots", "records", "blobs"], ["sequence", "roots", "records", "blobs"], "payload");
     const sequence = asArray(payload.sequence, "payload.sequence");
@@ -544,7 +547,7 @@ function validatePayload(value, limits) {
     const toolInputIds = new Set();
     for (let index = 0; index < roots.length; index++) {
         const root = asObject(roots[index], `payload.roots[${index}]`);
-        assertExactKeys(root, ["id", "topic", "summaryBlobId", "tier", "sourceRecordIds", "recoverable", "excluded"], ["id", "topic", "summaryBlobId", "tier", "sourceRecordIds", "recoverable"], `payload.roots[${index}]`);
+        assertExactKeys(root, ["id", "topic", "summaryBlobId", "tier", "sourceRecordIds", "recoverable", "excluded", ...(version === 2 ? ["imageDescriptions"] : [])], ["id", "topic", "summaryBlobId", "tier", "sourceRecordIds", "recoverable"], `payload.roots[${index}]`);
         const id = requireMatchingString(root.id, ROOT_ID, `payload.roots[${index}].id`);
         if (rootsById.has(id))
             fail(`duplicate root ID ${id}`);
@@ -671,6 +674,39 @@ function validatePayload(value, limits) {
     for (const id of rootsById.keys()) {
         if (!sequencedRoots.has(id))
             fail(`root ${id} is not present in sequence`);
+    }
+    const sourceUses = new Map();
+    for (const root of rootsById.values())
+        for (const id of root.sourceRecordIds)
+            sourceUses.set(id, (sourceUses.get(id) ?? 0) + 1);
+    for (const root of rootsById.values()) {
+        if (root.imageDescriptions === undefined)
+            continue;
+        const [source] = root.sourceRecordIds;
+        if (!root.recoverable || root.tier !== "warm" || root.sourceRecordIds.length !== 1 || sourceUses.get(source) !== 1) {
+            fail(`image root ${root.id} must have one exclusive recoverable source and be warm`);
+        }
+        const record = records[source];
+        const count = record.parts.filter(part => part.type === "attachment" && isImageMime(part.mime)).length;
+        const descriptions = asArray(root.imageDescriptions, `root ${root.id}.imageDescriptions`);
+        if (descriptions.length === 0 || descriptions.length > count)
+            fail(`invalid image description count for ${root.id}`);
+        let previous = 0;
+        for (const value of descriptions) {
+            const image = asObject(value, `image description in ${root.id}`);
+            assertExactKeys(image, ["index", "description"], ["index", "description"], "image description");
+            if (typeof image.index !== "number" || !Number.isSafeInteger(image.index) || image.index <= previous || image.index > count) {
+                fail(`invalid or unordered image index in ${root.id}`);
+            }
+            previous = image.index;
+            const description = requireString(image.description, "image description");
+            if (!description.trim() || description !== description.trim())
+                fail("image description must be non-empty and trimmed");
+        }
+        const summary = blobs[root.summaryBlobId];
+        if (summary.bindings.length || summary.data !== root.imageDescriptions.map(imageDescriptionText).join("\n")) {
+            fail(`image summary does not match the descriptions in ${root.id}`);
+        }
     }
     for (const id of hotRecords) {
         if (sourceRecords.has(id))

@@ -8,6 +8,7 @@ import type { Persistence } from "../services/persistence.js";
 import type { Tokenizer } from "../services/tokenizer.js";
 import type { BlockMetadata, CoreState } from "../types/state.js";
 import { cloneCoreState } from "../types/state.js";
+import { advanceTurnBasis } from "../adapters/opencode/request-clock.js";
 import { buildCompressionIndex } from "../core/compress/transaction.js";
 import { recordProjectionEdit } from "../core/projectionEdits.js";
 import type { HostMessageEntry } from "../adapters/opencode/host-types.js";
@@ -137,7 +138,6 @@ export async function readUpstreamSidecar(sessionId: string, dataHome?: string):
 export function planUpstreamSessionImport(input: Omit<ImportUpstreamSessionInput, "contentStore" | "persistence" | "dryRun">): UpstreamImportPlan {
   const parsed = parseUpstreamState(input.upstreamState);
   const parsedById = new Map(parsed.blocks.map(block => [block.blockId, block]));
-  const turnsByMessageId = userTurnsByMessage(input.hostEntries);
   if (input.currentState.sessionId !== input.sessionId) throw new Error("upstream import: local state belongs to another session");
   const byId = new Map(input.hostEntries.map(entry => [entry.info.id, entry]));
   if (byId.size !== input.hostEntries.length) throw new Error("upstream import: host history contains duplicate message ids");
@@ -145,7 +145,13 @@ export function planUpstreamSessionImport(input: Omit<ImportUpstreamSessionInput
     throw new Error("upstream import: host history contains another session");
   }
 
-  const mappedBlocks = parsed.blocks.map(block => mapBlock(block, parsed.messageIndex, turnsByMessageId, input.tokenizer));
+  const nextState = cloneCoreState(input.currentState);
+  advanceTurnBasis(input.hostEntries.slice().sort((a, b) => a.info.time.created - b.info.time.created
+    || a.info.id.localeCompare(b.info.id)), nextState);
+  const turnsByMessageId = new Map(nextState.turnBasis?.messageTurns);
+  const mappedBlocks = parsed.blocks.map(block => mapBlock(
+    block, parsed.messageIndex, turnsByMessageId.get(block.anchorMessageId) ?? nextState.currentTurn, input.tokenizer,
+  ));
   const sourceEntriesByBlock = new Map<string, HostMessageEntry[]>();
   const missing: string[] = [];
   const incompleteSourceBlockIds = new Set<string>();
@@ -170,7 +176,6 @@ export function planUpstreamSessionImport(input: Omit<ImportUpstreamSessionInput
     throw new Error("upstream import: our session already has a different compression graph");
   }
 
-  const nextState = cloneCoreState(input.currentState);
   if (!equivalent) {
     nextState.blockRegistry.clear();
     nextState.activeByAnchorMessageId.clear();
@@ -348,11 +353,10 @@ export async function importUpstreamSession(input: ImportUpstreamSessionInput): 
 function mapBlock(
   block: UpstreamBlock,
   messageIndex: Map<string, UpstreamMessageIndexEntry>,
-  turnsByMessageId: Map<string, number>,
+  createdAtTurn: number,
   tokenizer: Tokenizer,
 ): BlockMetadata {
   const blockId = `b${block.blockId}`;
-  const createdAtTurn = turnsByMessageId.get(block.anchorMessageId) ?? 0;
   const sourceTokens = block.effectiveMessageIds.reduce(
     (sum, messageId) => sum + (messageIndex.get(messageId)?.tokenCount ?? 0),
     0,
@@ -642,16 +646,6 @@ function validateGraph(
       }
     }
   }
-}
-
-function userTurnsByMessage(entries: HostMessageEntry[]): Map<string, number> {
-  const turnsByMessage = new Map<string, number>();
-  let turns = 0;
-  for (const entry of entries.slice().sort((a, b) => a.info.time.created - b.info.time.created || a.info.id.localeCompare(b.info.id))) {
-    if (entry.info.role === "user") turns++;
-    turnsByMessage.set(entry.info.id, turns);
-  }
-  return turnsByMessage;
 }
 
 function latestBlockId(blocks: UpstreamBlock[]): string | undefined {

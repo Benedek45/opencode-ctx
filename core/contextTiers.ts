@@ -3,7 +3,7 @@
 
 import type { ContextTierConfig } from "../types/config.js";
 import type { BlockMetadata, CoreState, RetrievalMode, TemporaryBlockRetrieval } from "../types/state.js";
-import type { Tokenizer } from "../services/tokenizer.js";
+import { CalibratedTokenizer, type Tokenizer } from "../services/tokenizer.js";
 import { resolveThreshold } from "./tokens.js";
 
 export interface TierDemotionPlan {
@@ -71,7 +71,7 @@ export function planTierDemotions(
   allowAgeDemotion = true
 ): TierDemotionPlan {
   const roots = selectActiveRootBlocks(state);
-  const warm = roots.filter(block => (block.projectionTier ?? "warm") === "warm");
+  const warm = roots.filter(block => !block.imageDescriptions && (block.projectionTier ?? "warm") === "warm");
   const eligible = new Set(warm.filter(block => block.durableSourceRef && block.durableSummaryRef).map(block => block.blockId));
   const demoted = new Set<string>();
   for (const block of warm) {
@@ -143,6 +143,7 @@ export function planDirectedTierSelection(
   for (const blockId of explicitDemote) {
     const block = rootsById.get(blockId);
     if (!block) return { ok: false, reason: `${blockId} is not an active root after compression` };
+    if (block.imageDescriptions) return { ok: false, reason: `${blockId} describes images in place and cannot be demoted independently of its message` };
     if ((block.projectionTier ?? "warm") !== "warm") return { ok: false, reason: `${blockId} is not warm` };
     if (!block.durableSourceRef || !block.durableSummaryRef) return { ok: false, reason: `${blockId} lacks complete durable archives` };
   }
@@ -153,13 +154,14 @@ export function planDirectedTierSelection(
     return { ok: true, plan: { promoteBlockIds: [...promote], demoteBlockIds: [...explicitDemote] } };
   }
   const cap = Math.max(0, resolveThreshold(config.warmMaxTokens, modelContextLimit));
-  let warmTokens = roots.reduce((sum, block) => {
+  const tierable = roots.filter(block => !block.imageDescriptions);
+  let warmTokens = tierable.reduce((sum, block) => {
     const willBeWarm = promoted.has(block.blockId)
       || (!demoted.has(block.blockId) && (block.projectionTier ?? "warm") === "warm");
     return sum + (willBeWarm ? tokenizer.countTokens(block.summaryText ?? "") : 0);
   }, 0);
 
-  for (const block of roots) {
+  for (const block of tierable) {
     if (warmTokens <= cap) break;
     const isWarm = promoted.has(block.blockId)
       || (!demoted.has(block.blockId) && (block.projectionTier ?? "warm") === "warm");
@@ -206,7 +208,11 @@ function catalogEntry(block: BlockMetadata): string {
   return `${block.blockId} | ${block.topic ?? "legacy"} | turn ${block.createdAtTurn ?? 0} | ${sourceCount} sources`;
 }
 
-/** Build a stable newest-first catalog, adding only whole entries that fit. */
+/**
+ * Build a stable newest-first catalog, adding only whole entries that fit.
+ * The cap uses the uncalibrated count: the catalog sits at the start of the
+ * prompt, so a drifting calibration ratio must not change which entries fit.
+ */
 export function buildColdCatalog(
   blocks: BlockMetadata[],
   config: ContextTierConfig,
@@ -218,13 +224,14 @@ export function buildColdCatalog(
     .sort(compareBlocks)
     .reverse();
   const cap = Math.max(0, resolveThreshold(config.catalogMaxTokens, modelContextLimit));
+  const counter = tokenizer instanceof CalibratedTokenizer ? tokenizer.base : tokenizer;
   const prefix = "Cold context catalog:";
   const selected: string[] = [];
   const selectedBlockIds: string[] = [];
   for (const block of cold) {
     const candidate = [...selected, catalogEntry(block)];
     const text = `${prefix}\n${candidate.join("\n")}`;
-    if (tokenizer.countTokens(text) <= cap) {
+    if (counter.countTokens(text) <= cap) {
       selected.push(candidate.at(-1)!);
       selectedBlockIds.push(block.blockId);
     }
@@ -233,7 +240,7 @@ export function buildColdCatalog(
   let text = selected.length ? `${prefix}\n${selected.join("\n")}` : "";
   if (overflow > 0) {
     const withOverflow = `${text || prefix}\n+${overflow} more cold blocks`;
-    if (tokenizer.countTokens(withOverflow) <= cap) text = withOverflow;
+    if (counter.countTokens(withOverflow) <= cap) text = withOverflow;
   }
   return { text, blockIds: selectedBlockIds, overflow };
 }
@@ -274,7 +281,7 @@ export function activateTemporaryRetrieval(state: CoreState, retrieval: Temporar
   state.temporaryRetrievals.set(retrieval.blockId, retrieval);
 }
 
-/** A TTL of N covers exactly N turns: [activatedAtTurn, expiresAtTurn). */
+/** A TTL of N covers exactly N requests: [activatedAtTurn, expiresAtTurn). */
 export function expireTemporaryRetrievals(state: CoreState, currentTurn: number): TemporaryBlockRetrieval[] {
   if (!(state.temporaryRetrievals instanceof Map)) state.temporaryRetrievals = new Map();
   const expired: TemporaryBlockRetrieval[] = [];

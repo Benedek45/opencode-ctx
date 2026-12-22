@@ -12,7 +12,7 @@ import type { CoreConfig } from "../types/config.js";
 import type { CoreState } from "../types/state.js";
 import type { TelemetryEvent } from "../types/telemetry.js";
 import { runDedup } from "./strategies/dedup.js";
-import { runStaleError } from "./strategies/staleError.js";
+import { DEFAULT_STALE_ERROR_TURNS, runStaleError } from "./strategies/staleError.js";
 import { runNearDupe, estimateNearDupeSavings, upgradeNearDupeDecisions } from "./strategies/nearDupe.js";
 import { runObservationMask, type OffloadRequest } from "./strategies/observationMask.js";
 import { shouldTriggerMasking } from "./budget.js";
@@ -204,7 +204,6 @@ function estimateDedupStaleSavings(
   }
 
   // Stale-error: sum input sizes of stale errored calls not already decided.
-  const DEFAULT_STALE_ERROR_TURNS = 3;
   for (const msg of messages) {
     if (msg.isIgnored) continue;
     for (const part of msg.parts) {

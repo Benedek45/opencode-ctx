@@ -93,6 +93,8 @@ export interface HostAssistantMessage {
     cache: { read: number; write: number };
   };
   finish?: string;
+  /** V2 context does not expose a native completion timestamp. */
+  ctxInFlight?: boolean;
 }
 
 export type HostMessage = HostUserMessage | HostAssistantMessage;
@@ -158,6 +160,8 @@ export interface HostToolStateCompleted {
   input: Record<string, unknown>;
   output: string;
   title: string;
+  attachments?: readonly { mime: string; url: string; filename?: string }[];
+  ctxImageDescriptions?: readonly { attachmentIndex: number; index: number; description: string }[];
   time: { start: number; end: number; compacted?: number };
 }
 
@@ -205,6 +209,7 @@ export type HostPart =
 export interface HostMessageEntry {
   info: HostMessage;
   parts: HostPart[];
+  ctxImageBlockId?: string;
 }
 
 // ── Plugin hook types ────────────────────────────────────────────────────────
@@ -233,6 +238,8 @@ export interface MessagesTransformOutput {
  */
 export interface SystemTransformInput {
   sessionID?: string;
+  /** V2 invokes this before messages.transform, so it describes the upcoming request. */
+  ctxBeforeMessages?: boolean;
   model: {
     id?: string;
     modelID?: string;

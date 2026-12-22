@@ -3,24 +3,17 @@ import type { Persistence } from "../../services/persistence.js";
 import type { Tokenizer } from "../../services/tokenizer.js";
 import type { CoreConfig } from "../../types/config.js";
 import { type CoreState } from "../../types/state.js";
-import type { HostMessageEntry } from "./host-types.js";
+import type { HostMessageEntry, HostPart } from "./host-types.js";
 import { type PortableBundle } from "./portable-context.js";
 export declare const IMPORTED_ENTRY_PREFIX = "__ctx_import_";
 export interface HandoffSnapshot {
+    normalizePart?: (part: HostPart) => HostPart;
     state: CoreState;
     /** Nudge-free projection with tiers rendered in full, rather than as a catalog. */
     projectedEntries: HostMessageEntry[];
     /** Same projection before root-summary overrides, retaining invisible root positions. */
     orderingEntries?: HostMessageEntry[];
     importedSeed?: ImportedSeed;
-}
-export interface CollectHandoffOptions {
-    /** Exact projected host message IDs to emit as HOT records. Undefined means all. */
-    messageIds?: ReadonlySet<string>;
-    /** Exact active root block IDs to emit. Undefined means all active roots. */
-    rootIds?: ReadonlySet<string>;
-    /** Include and verify durable root sources. Defaults to true. */
-    includeRecovery?: boolean;
 }
 export interface HandoffResourceReader {
     read(path: string, purpose?: "offload" | "attachment"): Promise<Uint8Array>;
@@ -34,7 +27,7 @@ export declare function localHandoffResourceReader(projectRoot: string, options?
     offloadRoots?: string[];
 }): HandoffResourceReader;
 /** Collect only the live projection and effective sources of active roots. */
-export declare function collectHandoff(snapshot: HandoffSnapshot, store: ContentStore, resources: HandoffResourceReader, options?: CollectHandoffOptions): Promise<PortableBundle>;
+export declare function collectHandoff(snapshot: HandoffSnapshot, store: ContentStore, resources: HandoffResourceReader): Promise<PortableBundle>;
 export interface ImportedSeed {
     bundle: PortableBundle;
     entries: HostMessageEntry[];
@@ -45,12 +38,7 @@ export interface ImportedSeed {
 }
 /** Never merge an imported synthetic ID supplied by the host as a new raw source. */
 export declare function composeRecoveryEntries(raw: HostMessageEntry[], seed?: ImportedSeed): HostMessageEntry[];
-export declare function loadImportedSeed(state: CoreState, store: ContentStore, resourceRoot: string, options?: {
-    readOnly?: boolean;
-    messageIds?: ReadonlySet<string>;
-    blockIds?: ReadonlySet<string>;
-    includeRecovery?: boolean;
-}): Promise<ImportedSeed | undefined>;
+export declare function loadImportedSeed(state: CoreState, store: ContentStore, resourceRoot: string): Promise<ImportedSeed | undefined>;
 export interface ImportHandoffInput {
     bundle: PortableBundle;
     currentState: CoreState;

@@ -1,6 +1,6 @@
 import type { CoreConfig } from "../../types/config.js";
 import type { NeutralMessage } from "../../types/neutral.js";
-import type { CompressionMode, CoreState, MessageCompressionEntry } from "../../types/state.js";
+import type { CompressionMode, CoreState, ImageDescription, MessageCompressionEntry } from "../../types/state.js";
 import type { Tokenizer } from "../../services/tokenizer.js";
 export interface CompressionRequest {
     /** Internal-only capability: never included in a model-facing tool schema. */
@@ -9,7 +9,7 @@ export interface CompressionRequest {
     topic: string;
     /** Optional source label retained for tool/UI display. */
     content?: string;
-    summary: string;
+    summary?: string;
     batchTopic?: string;
     startRef?: string;
     endRef?: string;
@@ -21,6 +21,7 @@ export interface CompressionRequest {
      * consumed like any included block, but their text is not carried verbatim.
      */
     rewriteBlockIds?: string[];
+    images?: ImageDescription[];
 }
 export interface CompressionPlan {
     request: CompressionRequest;
@@ -40,7 +41,7 @@ export interface CompressionPlan {
 }
 export interface CompressionValidationError {
     index: number;
-    code: "missing-field" | "empty-field" | "missing-target" | "reversed-range" | "empty-range" | "recent-range" | "overlap" | "invalid-block-reference" | "insufficient-savings" | "partial-tool-lifecycle";
+    code: "missing-field" | "empty-field" | "missing-target" | "reversed-range" | "empty-range" | "recent-range" | "overlap" | "invalid-block-reference" | "insufficient-savings" | "partial-tool-lifecycle" | "invalid-image";
     message: string;
 }
 export type CompressionBatchPlanResult = {

@@ -12,6 +12,8 @@
 //   state.dedupDecisions    → replace tool output with PLACEHOLDER_DEDUP
 //   state.staleErrorDecisions → replace tool input with PLACEHOLDER_STALE_ERROR_INPUT
 //   state.maskDecisions     → replace tool output with stored replacement text
+//   compress calls           → summary/description input text of committed calls (and of
+//                              rejected calls followed by a commit) replaced by a pointer
 //   state.compressionIndex  → effective source messages replaced by active blocks
 //   state.blockRegistry     → provides summary block text
 //   state.activeByAnchorMessageId → anchor → blockId for summary insertion
@@ -23,7 +25,9 @@ import type { Tokenizer } from "../services/tokenizer.js";
 import { PLACEHOLDER_DEDUP, PLACEHOLDER_STALE_ERROR_INPUT, PLACEHOLDER_NEAR_DUPE } from "./placeholders.js";
 import { buildCompressionIndex } from "./compress/transaction.js";
 import { buildColdCatalog, selectActiveRootBlocks } from "./contextTiers.js";
+import { withImageDescriptions } from "./compress/images.js";
 import { withEmergencyGapNotices } from "./compress/emergency.js";
+import { elideCompressInput, elidedReasoningMessageIds, isCommittedCompressCall, supersededCompressCallIds } from "./compress/callInputs.js";
 
 /**
  * Apply all stored pruning decisions to the message list.
@@ -102,8 +106,10 @@ export function applyDecisions(
   const insertedBlocks = new Set<string>();
 
   const result: NeutralMessage[] = [];
+  const supersededCompressCalls = supersededCompressCallIds(messages);
+  const elidedReasoning = elidedReasoningMessageIds(messages);
 
-  for (const msg of messages) {
+  for (let msg of messages) {
     const existingSummaryPart = msg.parts.find(part => part.type === "summary-block");
     if (existingSummaryPart?.type === "summary-block") {
       const blockId = existingSummaryPart.blockId;
@@ -139,7 +145,12 @@ export function applyDecisions(
     const blockId = anchorToBlock.get(msg.id);
     if (blockId && !insertedBlocks.has(blockId)) {
       const meta = blockRegistry.get(blockId);
-      if (meta && !coldBlockIds.has(blockId)) {
+      if (meta?.imageDescriptions) {
+        if (!msg.isIgnored) {
+          msg = withImageDescriptions(msg, blockId, meta.imageDescriptions);
+          insertedBlocks.add(blockId);
+        }
+      } else if (meta && !coldBlockIds.has(blockId)) {
         // Prefer the stored summaryText from the registry (available on re-feed
         // when the synthetic summary message is not in the input). Fall back to
         // searching the message list for the synthetic summary message (for
@@ -167,6 +178,8 @@ export function applyDecisions(
       if (p.type !== "tool") return false;
       const tp = p as ToolPart;
       return (
+        isCommittedCompressCall(tp) ||
+        supersededCompressCalls.has(tp.callId) ||
         dedupDecisions.has(tp.callId) ||
         staleErrorDecisions.has(tp.callId) ||
         nearDupeDecisions.has(tp.callId) ||
@@ -179,9 +192,11 @@ export function applyDecisions(
       continue;
     }
 
-    const newParts = msg.parts.map(p => {
+    const keptParts = elidedReasoning.has(msg.id) ? msg.parts.filter(p => p.type !== "reasoning") : msg.parts;
+    const newParts = keptParts.map(p => {
       if (p.type !== "tool") return p;
-      const tp = p as ToolPart;
+      const tp = elideCompressInput(p as ToolPart, supersededCompressCalls.has((p as ToolPart).callId));
+      if (tp !== p) return tp;
 
       // Dedup: replace output
       if (dedupDecisions.has(tp.callId) && tp.status === "completed") {

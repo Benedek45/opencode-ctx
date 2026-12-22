@@ -24,7 +24,7 @@ export declare const defaultTokenizer: Tokenizer;
  * instead of systematically biased estimates.
  */
 export declare class CalibratedTokenizer implements Tokenizer {
-    private readonly base;
+    readonly base: Tokenizer;
     readonly ratio: number;
     constructor(base: Tokenizer, ratio: number);
     countTokens(text: string): number;

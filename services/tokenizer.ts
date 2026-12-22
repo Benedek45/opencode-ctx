@@ -33,7 +33,7 @@ export const defaultTokenizer: Tokenizer = new CharTokenizer();
  */
 export class CalibratedTokenizer implements Tokenizer {
   constructor(
-    private readonly base: Tokenizer,
+    public readonly base: Tokenizer,
     public readonly ratio: number
   ) {}
 

@@ -74,6 +74,11 @@ export interface PipelineInput {
     nowMs: number;
     /** OpenCode-only safe message-channel delivery; other adapters inject themselves. */
     injectContextStatus?: boolean;
+    /** Raw tail identity; the status is placed only on a user tail. Null means no real raw tail. */
+    request?: {
+        id: string;
+        userMessageId?: string;
+    } | null;
     /** Leave silently dropped legacy runs unconverted for now (adapter storage is busy). */
     deferSilentEmergency?: boolean;
 }

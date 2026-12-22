@@ -5,7 +5,7 @@
 // and the core's NeutralMessage model. This is the only place that knows about
 // opencode types; the core never sees them.
 
-import type { NeutralMessage, NeutralPart, TokenUsage, ToolStatus } from "../../types/neutral.js";
+import type { NeutralMessage, NeutralPart, TokenUsage, ToolPart, ToolStatus } from "../../types/neutral.js";
 import type { CoreState } from "../../types/state.js";
 import type {
   HostMessageEntry,
@@ -14,6 +14,15 @@ import type {
   HostToolState,
   HostAssistantMessage,
 } from "./host-types.js";
+import { imageMimeForHostPart, isImageMime } from "./image-parts.js";
+import type { HostToolPart, HostToolStateCompleted } from "./host-types.js";
+import { isAssistantStub, isCtxSummaryEntry, isHostAssistant, isHostSummary, isHostUser, requestTurns } from "./request-clock.js";
+
+export { advanceTurnBasis } from "./request-clock.js";
+
+function toolImageKey(partId: string, index: number): string {
+  return `${partId}:attachment:${index}`;
+}
 
 /** Clone host entries so host re-feeds and projected mutations never alias. */
 export function cloneHostEntries(entries: HostMessageEntry[]): HostMessageEntry[] {
@@ -71,83 +80,19 @@ export function completedToolOutputs(entries: HostMessageEntry[]): Array<{
  *   - parts[].ignored === true -> isIgnored on the message
  *
  * With state, use the raw-feed turn basis even for compressed/projected subsets.
- * Unknown hydrated entries conservatively use the current turn. Legacy state
- * without a basis is right-aligned to its monotonic clock; standalone callers
- * without state retain positional user-turn counting.
+ * Unknown hydrated entries conservatively use the current request coordinate.
+ * Standalone callers map the observed request positions without mutating state.
  */
-export function toNeutral(entries: HostMessageEntry[], state?: Pick<CoreState, "currentTurn" | "turnBasis" | "importedContext">): NeutralMessage[] {
-  const turns = state?.turnBasis ? new Map(state.turnBasis.messageTurns) : undefined;
-  let userTurnCount = state ? Math.max(0, state.currentTurn - entries.filter(isUserTurn).length) : 0;
-  return entries.map(entry => {
-    if (isUserTurn(entry)) userTurnCount++;
-    const turn = entry.info.id.startsWith("__ctx_import_") && state?.importedContext
-      ? state.importedContext.importedAtTurn
-      : turns
-      ? turns.get(entry.info.id)
-        ?? (entry.info.role === "assistant" ? turns.get(entry.info.parentID) : undefined)
-        ?? state!.currentTurn
-      : userTurnCount;
-    return entryToNeutral(entry, turn);
-  });
+export function toNeutral(entries: HostMessageEntry[], state?: Pick<CoreState, "currentTurn" | "turnBasis">): NeutralMessage[] {
+  const turns = state ? new Map(state.turnBasis?.messageTurns) : requestTurns(entries);
+  const tail = !state ? [...entries].reverse().find(entry => isHostAssistant(entry) || isHostUser(entry)) : undefined;
+  const pendingId = state?.turnBasis?.pendingAssistantId ?? (tail && isAssistantStub(tail) ? tail.info.id : undefined);
+  return entries.map(entry => entryToNeutral(
+    entry, turns.get(entry.info.id) ?? state?.currentTurn ?? 0, entry.info.id === pendingId,
+  ));
 }
 
-function isUserTurn(entry: HostMessageEntry): boolean {
-  return entry.info.role === "user" && !isCtxSummaryEntry(entry)
-    && !entry.info.id.startsWith("__ctx_import_")
-    && !entry.info.id.startsWith("__summary_")
-    && !entry.info.id.startsWith("__manual_");
-}
-
-/** Advance only from raw host history; projection/hydration must never tick the clock. */
-export function advanceTurnBasis(entries: HostMessageEntry[], state: CoreState): void {
-  const users = entries.filter(isUserTurn);
-  const prior = new Map(state.turnBasis?.messageTurns);
-  const previousUserId = state.turnBasis?.latestUserId;
-  const latestUserId = users.at(-1)?.info.id;
-  let anchor = previousUserId;
-  if (latestUserId) {
-    if (!previousUserId) {
-      // Legacy sidecars have a clock but no anchor. Adopt, never reset, that clock.
-      state.currentTurn = Math.max(state.currentTurn, users.length);
-      anchor = latestUserId;
-    } else if (!prior.has(latestUserId)) {
-      let overlap = users.length - 1;
-      while (overlap >= 0 && !prior.has(users[overlap].info.id)) overlap--;
-      // With no overlap, hidden turn counts are unknowable. Count only the new tail.
-      state.currentTurn += overlap >= 0 ? users.length - 1 - overlap : 1;
-      anchor = latestUserId;
-    }
-  }
-
-  const userTurns = new Map<string, number>();
-  let turn = state.currentTurn;
-  for (let i = users.length - 1; i >= 0; i--) {
-    const id = users[i].info.id;
-    turn = Math.min(turn, prior.get(id) ?? turn);
-    userTurns.set(id, turn);
-    turn = Math.max(0, turn - 1);
-  }
-  const messageTurns = new Map<string, number>();
-  // Leading/tool-only entries have no reliable positional age: protect unknowns.
-  turn = state.currentTurn;
-  for (const entry of entries) {
-    if (isUserTurn(entry)) turn = userTurns.get(entry.info.id)!;
-    const parentTurn = entry.info.role === "assistant"
-      ? userTurns.get(entry.info.parentID) ?? prior.get(entry.info.parentID)
-      : undefined;
-    messageTurns.set(entry.info.id, prior.get(entry.info.id) ?? parentTurn ?? turn);
-  }
-  // Bound tracking to this feed, but retain the anchor across tool-only re-feeds.
-  if (anchor && !messageTurns.has(anchor)) messageTurns.set(anchor, prior.get(anchor)!);
-  state.turnBasis = { latestUserId: anchor, messageTurns: [...messageTurns] };
-}
-
-function isCtxSummaryEntry(entry: HostMessageEntry): boolean {
-  return entry.info.id.startsWith("__summary_b") ||
-    (entry.info.role === "user" && entry.info.agent === "ctx-compress");
-}
-
-function entryToNeutral(entry: HostMessageEntry, userTurnCount: number): NeutralMessage {
+function entryToNeutral(entry: HostMessageEntry, turn: number, isInFlight: boolean): NeutralMessage {
   const { info, parts } = entry;
 
   const role = info.role === "user" ? "user" : "assistant";
@@ -155,12 +100,8 @@ function entryToNeutral(entry: HostMessageEntry, userTurnCount: number): Neutral
   const createdAt = info.time.created;
 
   // Detect native compaction: AssistantMessage.summary === true OR a compaction part
-  const hasCompactionPart = parts.some(p => p.type === "compaction");
   const ctxSummary = isCtxSummaryEntry(entry);
-  const isSummary =
-    ctxSummary ||
-    hasCompactionPart ||
-    (info.role === "assistant" && (info as HostAssistantMessage).summary === true);
+  const isSummary = isHostSummary(entry);
 
   // Detect ignored: any text part with ignored === true marks the whole message
   const isIgnored = parts.some(
@@ -186,6 +127,7 @@ function entryToNeutral(entry: HostMessageEntry, userTurnCount: number): Neutral
   const blockId = ctxSummary
     ? info.id.replace(/^__summary_/, "")
     : undefined;
+  let imageIndex = 0;
   const neutralParts = ctxSummary
     ? [{
         type: "summary-block" as const,
@@ -195,7 +137,25 @@ function entryToNeutral(entry: HostMessageEntry, userTurnCount: number): Neutral
             ? String((parts.find(p => p.type === "text") as { text: string }).text)
             : "",
       }]
-    : parts.flatMap(p => partToNeutral(p, userTurnCount));
+    : parts.flatMap((p): NeutralPart[] => {
+        const replacement = p as { ctxImageIndex?: number; text?: string };
+        if (replacement.ctxImageIndex !== undefined) {
+          imageIndex = Math.max(imageIndex, replacement.ctxImageIndex);
+          return [{ type: "image", index: replacement.ctxImageIndex, partId: p.id, description: replacement.text ?? "" }];
+        }
+        if (imageMimeForHostPart(p)) return [{ type: "image", index: ++imageIndex, partId: p.id }];
+        const neutral = partToNeutral(p, turn);
+        if (p.type === "tool") {
+          const state = (p as HostToolPart).state;
+          if (state.status === "completed" && state.attachments) state.attachments.forEach((attachment, attachmentIndex) => {
+            if (!isImageMime(attachment.mime)) return;
+            const index = ++imageIndex;
+            const description = state.ctxImageDescriptions?.find(image => image.attachmentIndex === attachmentIndex)?.description;
+            neutral.push({ type: "image", index, partId: toolImageKey(p.id, attachmentIndex), description });
+          });
+        }
+        return neutral;
+      });
 
   return {
     id: info.id,
@@ -203,14 +163,17 @@ function entryToNeutral(entry: HostMessageEntry, userTurnCount: number): Neutral
     role,
     sessionId,
     createdAt,
+    turn,
+    isInFlight: isInFlight || undefined,
     isSummary: isSummary || undefined,
     isIgnored: isIgnored || undefined,
     parts: neutralParts,
+    imageBlockId: entry.ctxImageBlockId,
     tokens,
   };
 }
 
-function partToNeutral(part: HostPart, userTurnCount: number): NeutralPart[] {
+function partToNeutral(part: HostPart, turn: number): NeutralPart[] {
   switch (part.type) {
     case "text": {
       const tp = part as { type: "text"; text: string };
@@ -241,8 +204,7 @@ function partToNeutral(part: HostPart, userTurnCount: number): NeutralPart[] {
           status,
           input,
           output,
-          // Assigned on the same user-turn clock as state.currentTurn.
-          turn: userTurnCount,
+          turn,
         },
       ];
     }
@@ -499,19 +461,29 @@ function applyMutationsToEntry(
   neutral: NeutralMessage
 ): HostMessageEntry {
   // Build a map from callID -> neutral tool part for quick lookup
-  const neutralToolByCallId = new Map<string, { output?: string; input: unknown }>();
+  const neutralToolByCallId = new Map<string, ToolPart>();
   for (const part of neutral.parts) {
     if (part.type === "tool") {
-      neutralToolByCallId.set(part.callId, { output: part.output, input: part.input });
+      neutralToolByCallId.set(part.callId, part);
     }
   }
 
   // Build a map from position -> neutral text part for nudge injection
   // (nudges are appended to text parts)
   const neutralTextParts = neutral.parts.filter(p => p.type === "text");
+  const imageDescriptions = new Map(neutral.parts.flatMap(p =>
+    p.type === "image" && p.description !== undefined ? [[p.partId, p] as const] : []));
+
+  // The core leaves out all reasoning of a turn (see core/compress/callInputs.ts);
+  // a partial reasoning count is never produced, so only the all-removed case is mapped.
+  const dropReasoning = !neutral.parts.some(p => p.type === "reasoning");
+  const sourceParts = dropReasoning ? original.parts.filter(part => part.type !== "reasoning") : original.parts;
 
   let textPartIdx = 0;
-  const newParts: HostPart[] = original.parts.map(part => {
+  const newParts: HostPart[] = sourceParts.map(part => {
+    const image = imageDescriptions.get(part.id);
+    if (image) return { type: "text", id: part.id, sessionID: part.sessionID, messageID: part.messageID,
+      text: image.description, ctxImageIndex: image.index };
     if (part.type === "tool") {
       const tp = part as {
         id: string; sessionID: string; messageID: string;
@@ -522,10 +494,22 @@ function applyMutationsToEntry(
 
       // Apply output mutation (mask/offload replacement)
       if (tp.state.status === "completed" && neutralTool.output !== undefined) {
-        const newState: HostToolState = {
+        const descriptions = tp.state.attachments?.flatMap((_attachment, attachmentIndex) => {
+          const image = imageDescriptions.get(toolImageKey(part.id, attachmentIndex));
+          return image?.description === undefined ? [] : [{ attachmentIndex, index: image.index, description: image.description }];
+        });
+        const isV2 = "ctxV2" in part;
+        const appended = !isV2 && descriptions?.length && !tp.state.ctxImageDescriptions?.length
+          ? `\n${descriptions.map(image => image.description).join("\n")}` : "";
+        const newState: HostToolStateCompleted = {
           ...tp.state,
-          output: neutralTool.output,
-        } as HostToolState;
+          output: neutralTool.output + appended,
+          ...(descriptions?.length ? { ctxImageDescriptions: descriptions } : {}),
+        };
+        if (!isV2 && descriptions?.length) {
+          const removed = new Set(descriptions.map(image => image.attachmentIndex));
+          newState.attachments = newState.attachments?.filter((_attachment, index) => !removed.has(index));
+        }
         return { ...tp, state: newState };
       }
 
@@ -561,5 +545,9 @@ function applyMutationsToEntry(
     return part;
   });
 
-  return { info: original.info, parts: newParts };
+  if (neutral.imageRefTag && !newParts.some(part => part.id === `${neutral.id}:ctx-image-ref`)) {
+    newParts.unshift({ type: "text", id: `${neutral.id}:ctx-image-ref`, sessionID: neutral.sessionId,
+      messageID: neutral.id, text: neutral.imageRefTag });
+  }
+  return { info: original.info, parts: newParts, ...(neutral.imageBlockId ? { ctxImageBlockId: neutral.imageBlockId } : {}) };
 }

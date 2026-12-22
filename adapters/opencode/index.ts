@@ -3,21 +3,12 @@
 
 export { CtxPlugin } from "./plugin.js";
 export { collectHandoff, importHandoff, loadImportedSeed, composeRecoveryEntries, localHandoffResourceReader, assertNewHandoffSession } from "./context-handoff.js";
-export type { HandoffSnapshot, HandoffResourceReader, CollectHandoffOptions, ImportedSeed, ImportHandoffInput, ImportHandoffResult } from "./context-handoff.js";
+export type { HandoffSnapshot, HandoffResourceReader, ImportedSeed, ImportHandoffInput, ImportHandoffResult } from "./context-handoff.js";
 export { encodeBundle, decodeBundle, PORTABLE_LIMITS } from "./portable-context.js";
 export type { PortableBundle, PortablePayload, PortableRecord, PortableRoot, PortablePart, PortableBlob, PortableLimits } from "./portable-context.js";
 export { readBundleFile, writeBundleFile, parseHandoffArguments } from "./portable-context-io.js";
 export { createHandoffHostReader } from "./handoff-host.js";
 export type { HandoffHostReader } from "./handoff-host.js";
-export { REMOTE_CONTEXT_BRIDGE_KEY, normalizeRemoteContextDirectory, registerRemoteContextBridge } from "./remote-context-bridge.js";
-export type {
-  RemoteContextBridge,
-  RemoteContextCapture,
-  RemoteContextCaptureRequest,
-  RemoteContextCaptureSelection,
-  RemoteContextRange,
-  RemoteContextSelectionRequest,
-} from "./remote-context-bridge.js";
 export { toNeutral, applyNeutral } from "./map.js";
 export { buildCoreConfig, extractPluginOptions, isInternalModel, validateRuntimeConfig } from "./config.js";
 export {

@@ -39,10 +39,10 @@ function injectRefTag(msg: NeutralMessage): NeutralMessage {
   const idx = msg.parts.findIndex(
     p => p.type === "text" && (p as TextPart).text.trim() !== ""
   );
-  if (idx === -1) return msg;
+  const tag = `<ctx-message-id>${msg.ref}</ctx-message-id>`;
+  if (idx === -1) return msg.parts.some(part => part.type === "image") ? { ...msg, imageRefTag: tag } : msg;
 
   const part = msg.parts[idx] as TextPart;
-  const tag = `<ctx-message-id>${msg.ref}</ctx-message-id>`;
 
   // Defensive idempotency: if a leading tag survived (it shouldn't — tagging
   // strips inbound tags), drop it before prepending the authoritative one.

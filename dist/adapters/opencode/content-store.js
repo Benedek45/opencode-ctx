@@ -716,6 +716,21 @@ export class FilesystemContentStore {
         this.shared.contentWriteChain = operation.then(() => undefined, () => undefined);
         return operation;
     }
+    /** Ids without a blob file. Stats only: no index, write queue or repair. */
+    async missingBlobs(ids) {
+        const missing = [];
+        for (const id of ids) {
+            try {
+                await stat(blobPath(this.blobsDir, id));
+            }
+            catch (err) {
+                if (err.code !== "ENOENT")
+                    throw err;
+                missing.push(id);
+            }
+        }
+        return missing;
+    }
     async getExclusive(id, publish = true) {
         validateBlobId(id);
         const index = await this.loadIndex();

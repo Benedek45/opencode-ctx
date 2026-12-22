@@ -14,13 +14,13 @@ export const PROFILES = {
     },
     /**
      * code: conservative masking; plain mask for non-re-fetchable tools
-     * (preserves context for debugging). Recency guard in user-turn units:
-     * 8 back-and-forths keeps the active debugging thread fully visible.
+     * (preserves context for debugging). Unclassified tools have a 32-request
+     * retention window so active debugging stays visible longer.
      */
     code: {
         preferOffload: false,
         usePlainMaskForStateful: true,
-        recencyGuardTurns: 8,
+        recencyGuardTurns: 32,
         maskTriggerThreshold: 200_000,
     },
     /**

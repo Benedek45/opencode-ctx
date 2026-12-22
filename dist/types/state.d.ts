@@ -1,5 +1,10 @@
 import type { LayeredConfig, ProfileName } from "./config.js";
+export declare const INITIAL_REQUEST_REUSE = 20;
 export type CompressionMode = "range" | "message";
+export interface ImageDescription {
+    index: number;
+    description: string;
+}
 export type RetrievalMode = "summary" | "exact";
 export interface TemporaryBlockRetrieval {
     blockId: string;
@@ -12,6 +17,8 @@ export interface TemporaryBlockRetrieval {
 }
 /** Metadata for a single compression block in the durable compression graph. */
 export interface BlockMetadata {
+    /** Partial overlay on a single source, ordered by original image ordinal. */
+    imageDescriptions?: ImageDescription[];
     blockId: string;
     /** Absent on historical/model-written blocks. Never inferred from summary text. */
     origin?: "emergency";
@@ -44,7 +51,7 @@ export interface BlockMetadata {
     updatedAtTurn: number;
     /** The raw message IDs that were compressed into this block. */
     sourceMessageIds: string[];
-    /** Turn number when this block was created. */
+    /** Request coordinate when this block was created. */
     createdAtTurn: number;
     /** Token count of the block text. */
     tokens: number;
@@ -60,7 +67,7 @@ export interface MessageCompressionEntry {
     masked: boolean;
     /** Whether this message's tool output has been offloaded to disk. */
     offloaded: boolean;
-    /** Turn at which masking was applied. */
+    /** Request coordinate at which masking was applied. */
     maskedAt?: number;
     /** Path to the offloaded file, if offloaded. */
     offloadPath?: string;
@@ -88,7 +95,7 @@ export interface NudgeAnchors {
  * the model directly to force a real narrative compress.
  */
 export interface NudgeEscalationState {
-    /** Consecutive pipeline turns spent at "upper" or "safety-cap" without an intervening compress run. */
+    /** Consecutive delivered requests at "upper" or "safety-cap" without a compression attempt. */
     ignoredStreak: number;
     /** stats.totalCompressRuns observed the last time the streak was evaluated (detects model compliance). */
     compressRunsAtLastCheck: number;
@@ -229,26 +236,25 @@ export interface CoreState {
      * Adaptive Cost-ROI `E_turns` estimate (core/budget/costRoi.ts): an EWMA of
      * the observed turn-gap between successive cache-busting events (dedup/
      * stale-error/near-dupe rewrites or observation-mask passes that cleared the
-     * Cost-ROI gate), replacing a fixed heuristic constant. Initialized to 5 (the
-     * prior hardcoded default) so a fresh session behaves identically until it
-     * has observed history of its own.
+     * Cost-ROI gate), replacing a fixed heuristic constant. Initialized to 20
+     * provider requests until the session has observed gaps of its own.
      */
     eTurnsEstimate: number;
     /** Whether `lastCacheBustTurn` contains an observed event, including turn zero. */
     hasRecordedCacheBust: boolean;
-    /** Turn number at which the last cache-busting event was recorded. */
+    /** Request coordinate at which the last cache-busting event was recorded. */
     lastCacheBustTurn: number;
     /**
      * Token count calibration state.
      *
      * `ratio` is an EWMA of (provider_actual_input_tokens / local_estimated_tokens)
-     * associated adapter-side with the exact prior outbound request via parentID.
+     * associated adapter-side with the exact prior outbound request.
      * A CharTokenizer (len/4) can underestimate by 15–40% on code-heavy sessions;
      * once calibrated, all thresholds (nudge percentages, hardCap, cost-ROI) are
      * applied to accurate counts instead of systematically biased estimates.
      *
-     * Initialized to ratio=1.0 (no correction) until the first real turn with a
-     * provider-reported count. `sampleCount` tracks how many turns have been
+     * Initialized to ratio=1.0 (no correction) until the first request with a
+     * provider-reported count. `sampleCount` tracks how many requests have been
      * used to estimate (used to decide whether to apply correction at all).
      */
     tokenCalibration: {
@@ -271,6 +277,8 @@ export interface CoreState {
         ratio: number;
         sampleCount: number;
     }>;
+    /** Unmarked sidecars learned ratios without counting tool schemas and host notices. */
+    calibrationBasis?: "request";
     /**
      * Model-visible request metrics and the exact outbound sample awaiting the
      * provider's usage report. Derived target/removal values are never persisted.
@@ -279,15 +287,27 @@ export interface CoreState {
         modelKey?: string;
         /** Calibrated projected-history estimate from the previous provider request. */
         lastRequestTokens?: number;
-        /** Monotonic pipeline request sequence, distinct from user-turn count. */
+        /** Monotonic pipeline projection sequence, including repeated feeds. */
         lastRequestSequence?: number;
         /** Recent assistant usage records already consumed, preventing re-feed duplication. */
         consumedCalibrationAssistantIds?: string[];
-        /** Base-tokenizer estimate matched later via assistant.parentID. */
+        /** Base-tokenizer estimate matched to the first response after the raw request anchor. */
         pendingCalibration?: {
             modelKey: string;
             requestMessageId: string;
+            /** Some hosts include the new assistant's still-empty message in the request. */
+            responseMessageId?: string;
             baseEstimatedTokens: number;
+        };
+        /** Bounded retries for usage events that arrive after the next context hook. */
+        deferredCalibration?: Array<{
+            responseMessageId: string;
+            baseEstimatedTokens: number;
+        }>;
+        /** Keep delta and nudge accounting stable when a hook repeats the same request. */
+        lastDeliveredRequest?: {
+            id: string;
+            previousTokens?: number;
         };
         /** Byte-stable status/nudge reapplied to one user turn throughout its tool loop. */
         anchoredStatus?: {
@@ -301,13 +321,19 @@ export interface CoreState {
     modelContextLimit: number;
     systemPromptTokens: number;
     compressionTiming: CompressionTiming;
+    /** Legacy native-compaction timestamp in milliseconds. */
     lastCompaction?: number;
+    /** Number of provider responses observed before this request. */
     currentTurn: number;
-    /** Adapter-observed turns for the latest raw feed, plus the latest user anchor.
-     * Optional for existing sidecars; tuples remain JSON-safe without a host type.
+    /** Unmarked sidecars use the legacy user-message clock. */
+    turnClock?: "request";
+    /** Clock coordinates for the latest raw feed plus the latest counted assistant.
+     * `latestUserId` is retained only for old sidecar compatibility.
      */
     turnBasis?: {
         latestUserId?: string;
+        latestAssistantId?: string;
+        pendingAssistantId?: string;
         messageTurns: Array<[string, number]>;
     };
     activeProfile: ProfileName;

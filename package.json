@@ -1,6 +1,6 @@
 {
   "name": "opencode-ctx",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "OpenCode 2 context-management plugin: HOT/WARM/COLD compression tiers, model-driven compress tools, mechanical tool-output pruning, durable archives, and a local dashboard",
   "keywords": [
     "opencode",
@@ -51,6 +51,14 @@
   },
   "optionalDependencies": {
     "@anthropic-ai/tokenizer": "^0.0.4"
+  },
+  "peerDependencies": {
+    "effect": ">=4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "effect": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@opencode/plugin": "2.0.29",

@@ -3,6 +3,9 @@
 
 import { Buffer } from "node:buffer";
 import { createHash, timingSafeEqual } from "node:crypto";
+import { imageDescriptionText } from "../../core/compress/images.js";
+import type { ImageDescription } from "../../types/state.js";
+import { isImageMime } from "./image-parts.js";
 
 export interface PortableBinding {
   path: string;
@@ -36,6 +39,7 @@ export interface PortableRecord {
 }
 
 export interface PortableRoot {
+  imageDescriptions?: ImageDescription[];
   id: string;
   topic: string;
   summaryBlobId: string;
@@ -54,7 +58,7 @@ export interface PortablePayload {
 
 export interface PortableBundle {
   format: "ctx-context";
-  version: 1;
+  version: 1 | 2;
   mode: "handoff";
   payload: PortablePayload;
   sha256: string;
@@ -413,8 +417,9 @@ export function createBundle(payload: PortablePayload, limits?: Partial<Portable
 }
 
 function createBundleWithLimits(payload: PortablePayload, resolved: PortableLimits): PortableBundle {
-  validatePayload(payload, resolved);
-  const unsigned = { format: "ctx-context", version: 1, mode: "handoff", payload } as const;
+  const version = Array.isArray(payload?.roots) && payload.roots.some(root => root?.imageDescriptions !== undefined) ? 2 : 1;
+  validatePayload(payload, resolved, version);
+  const unsigned = { format: "ctx-context", version, mode: "handoff", payload } as const;
   const metrics = canonicalMetrics(unsigned, resolved.maxDepth, resolved.maxFileBytes);
   if (metrics.byteLength + ENVELOPE_DIGEST_FIELD_BYTES > resolved.maxFileBytes) {
     fail(`bundle exceeds maxFileBytes (${metrics.byteLength + ENVELOPE_DIGEST_FIELD_BYTES} > ${resolved.maxFileBytes})`);
@@ -467,11 +472,11 @@ function validateBundleWithLimits(parsed: unknown, resolved: PortableLimits): Po
   const envelope = asObject(parsed, "envelope");
   assertExactKeys(envelope, ["format", "version", "mode", "payload", "sha256"],
     ["format", "version", "mode", "payload", "sha256"], "envelope");
-  if (envelope.format !== "ctx-context" || envelope.version !== 1 || envelope.mode !== "handoff") {
+  if (envelope.format !== "ctx-context" || (envelope.version !== 1 && envelope.version !== 2) || envelope.mode !== "handoff") {
     fail("unsupported envelope format, version, or mode");
   }
   const digest = requireDigest(envelope.sha256, "envelope.sha256");
-  validatePayload(envelope.payload, resolved);
+  validatePayload(envelope.payload, resolved, envelope.version);
 
   const metrics = canonicalMetrics({
     format: envelope.format,
@@ -486,7 +491,7 @@ function validateBundleWithLimits(parsed: unknown, resolved: PortableLimits): Po
   return envelope as unknown as PortableBundle;
 }
 
-function validatePayload(value: unknown, limits: PortableLimits): asserts value is PortablePayload {
+function validatePayload(value: unknown, limits: PortableLimits, version: 1 | 2): asserts value is PortablePayload {
   const payload = asObject(value, "payload");
   assertExactKeys(payload, ["sequence", "roots", "records", "blobs"],
     ["sequence", "roots", "records", "blobs"], "payload");
@@ -590,7 +595,7 @@ function validatePayload(value: unknown, limits: PortableLimits): asserts value 
   const toolInputIds = new Set<string>();
   for (let index = 0; index < roots.length; index++) {
     const root = asObject(roots[index], `payload.roots[${index}]`);
-    assertExactKeys(root, ["id", "topic", "summaryBlobId", "tier", "sourceRecordIds", "recoverable", "excluded"],
+    assertExactKeys(root, ["id", "topic", "summaryBlobId", "tier", "sourceRecordIds", "recoverable", "excluded", ...(version === 2 ? ["imageDescriptions"] : [])],
       ["id", "topic", "summaryBlobId", "tier", "sourceRecordIds", "recoverable"], `payload.roots[${index}]`);
     const id = requireMatchingString(root.id, ROOT_ID, `payload.roots[${index}].id`);
     if (rootsById.has(id)) fail(`duplicate root ID ${id}`);
@@ -704,6 +709,34 @@ function validatePayload(value: unknown, limits: PortableLimits): asserts value 
 
   for (const id of rootsById.keys()) {
     if (!sequencedRoots.has(id)) fail(`root ${id} is not present in sequence`);
+  }
+  const sourceUses = new Map<string, number>();
+  for (const root of rootsById.values()) for (const id of root.sourceRecordIds) sourceUses.set(id, (sourceUses.get(id) ?? 0) + 1);
+  for (const root of rootsById.values()) {
+    if (root.imageDescriptions === undefined) continue;
+    const [source] = root.sourceRecordIds;
+    if (!root.recoverable || root.tier !== "warm" || root.sourceRecordIds.length !== 1 || sourceUses.get(source) !== 1) {
+      fail(`image root ${root.id} must have one exclusive recoverable source and be warm`);
+    }
+    const record = records[source] as unknown as PortableRecord;
+    const count = record.parts.filter(part => part.type === "attachment" && isImageMime(part.mime)).length;
+    const descriptions = asArray(root.imageDescriptions, `root ${root.id}.imageDescriptions`);
+    if (descriptions.length === 0 || descriptions.length > count) fail(`invalid image description count for ${root.id}`);
+    let previous = 0;
+    for (const value of descriptions) {
+      const image = asObject(value, `image description in ${root.id}`);
+      assertExactKeys(image, ["index", "description"], ["index", "description"], "image description");
+      if (typeof image.index !== "number" || !Number.isSafeInteger(image.index) || image.index <= previous || image.index > count) {
+        fail(`invalid or unordered image index in ${root.id}`);
+      }
+      previous = image.index;
+      const description = requireString(image.description, "image description");
+      if (!description.trim() || description !== description.trim()) fail("image description must be non-empty and trimmed");
+    }
+    const summary = blobs[root.summaryBlobId] as unknown as PortableBlob;
+    if (summary.bindings.length || summary.data !== root.imageDescriptions.map(imageDescriptionText).join("\n")) {
+      fail(`image summary does not match the descriptions in ${root.id}`);
+    }
   }
   for (const id of hotRecords) {
     if (sourceRecords.has(id)) fail(`source record ${id} cannot also be HOT`);

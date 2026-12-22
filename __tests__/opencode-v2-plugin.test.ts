@@ -2,7 +2,7 @@
 // OpenCode V2 binding: real V1 context-manager hooks driven through a fake V2 plugin context.
 
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Plugin } from "@opencode/plugin";
@@ -11,9 +11,11 @@ import { V2HostRuntime, type V2EventLike } from "../adapters/opencode-v2/host.js
 import type { V2Message } from "../adapters/opencode-v2/map.js";
 import { buildCompressionGuidance } from "../core/nudges.js";
 import { ALWAYS_PROTECTED_TOOLS } from "../core/defaults.js";
+import { ESCALATION_STREAK_THRESHOLD } from "../core/nudges.js";
 import { FilePersistence } from "../adapters/opencode/services.js";
 import { FilesystemContentStore } from "../adapters/opencode/content-store.js";
 import { loadCompressionSource } from "../adapters/opencode/compression-archive.js";
+import { createInitialState } from "../types/state.js";
 
 class FakeMessage implements V2Message {
   readonly id?: string;
@@ -142,6 +144,182 @@ async function runContext(fake: Awaited<ReturnType<typeof loadPlugin>>, sessionI
 }
 
 describe("opencode v2 plugin binding", () => {
+  for (const withStub of [false, true]) {
+    it(`keeps every message already sent byte-identical through a tool loop (assistant stub: ${withStub})`, async () => {
+      const fake = await loadPlugin({ tokenizer: "char", automation: { automaticPruning: false } });
+      const sessionID = `ses_status_${withStub}`;
+      const persistence = new FilePersistence(join(fake.dir, "storage"));
+      const [user, firstAssistant, firstResult] = turn(1, true);
+      const stub = msg({ ...firstAssistant, content: [] });
+      const first = await runContext(fake, sessionID, withStub ? [user, stub] : [user]);
+      expect(JSON.stringify(first[0])).toContain("Context status for openai/gpt-x");
+      expect((await persistence.load(sessionID))!.currentTurn).toBe(0);
+      const [_, nextAssistant, nextResult] = turn(2, true);
+      const nextStub = msg({ ...nextAssistant, content: [] });
+      const loop = [user, firstAssistant, firstResult];
+      const second = await runContext(fake, sessionID, withStub ? [...loop, nextStub] : loop);
+      expect(second[0]).toEqual(first[0]);
+      expect(second[1]).toEqual(firstAssistant);
+      expect(second[2]).toBe(firstResult);
+      expect(second.filter(message => message.role === "user")).toHaveLength(1);
+      expect((await persistence.load(sessionID))!.currentTurn).toBe(1);
+      expect(await runContext(fake, sessionID, withStub ? [...loop, nextStub] : loop)).toEqual(second);
+
+      const originalContent = [{ type: "text", text: "structured result " + "x".repeat(4_000) }];
+      const inlineResult = { ...nextResult.content[0], result: { type: "content", value: originalContent } };
+      const inlineAssistant = msg({ ...nextAssistant, content: [
+        { type: "reasoning", text: "thinking", metadata: { provider: { signature: "original" } } },
+        ...nextAssistant.content, inlineResult,
+      ] });
+      const third = await runContext(fake, sessionID, [...loop, inlineAssistant]);
+      expect(third[0]).toEqual(first[0]);
+      expect(third[1]).toEqual(firstAssistant);
+      expect(third[2]).toBe(firstResult);
+      expect(third[3]).toBe(inlineAssistant);
+      const state = (await persistence.load(sessionID))!;
+      expect(state.currentTurn).toBe(2);
+      expect(state.contextTokenMetrics.lastRequestTokens).toBeGreaterThan(1_000);
+
+      const noTool = turn(3, false)[1];
+      const fallback = await runContext(fake, sessionID, [...loop, inlineAssistant, noTool]);
+      expect(fallback[0]).toEqual(first[0]);
+      expect(fallback[3]).toBe(inlineAssistant);
+      expect(JSON.stringify(fallback.slice(1))).not.toContain("Context status");
+    });
+  }
+
+  it("masks and offloads expired results inside a single user turn; the latest result stays intact", async () => {
+    const fake = await loadPlugin({ tokenizer: "char", minRepruneInterval: 0, clearAtLeast: 0,
+      costRoi: { enabled: false }, nudges: { maskTriggerThreshold: 0 } });
+    const sessionID = "ses_single_turn";
+    const loop = [turn(1, false)[0]];
+    for (let i = 1; i <= 23; i++) {
+      const [, assistant, result] = turn(i, true);
+      const name = i === 1 ? "read" : "shell";
+      const text = `unique result ${i}\n` + `many distinct result lines ${i}\n`.repeat(160);
+      loop.push(msg({ ...assistant, content: [{ ...assistant.content[0], name }] }),
+        msg({ ...result, content: [{ ...result.content[0], name, result: { type: "text", value: text } }] }));
+    }
+    const out = await runContext(fake, sessionID, loop);
+    const results = out.filter(message => message.role === "tool");
+    expect(JSON.stringify(results[0])).toContain("offloaded to save context");
+    expect(JSON.stringify(results[1])).toContain("condensed to save context");
+    const state = (await new FilePersistence(join(fake.dir, "storage")).load(sessionID))!;
+    expect(state.currentTurn).toBe(23);
+    const offloadPath = state.messageIndex.get("call_1")?.offloadPath;
+    expect(offloadPath).toBeDefined();
+    expect(await readFile(offloadPath!, "utf8")).toBe((loop[2].content[0].result as { value: string }).value);
+    expect(state.maskDecisions.has("call_4")).toBe(false);
+    expect(state.maskDecisions.has("call_23")).toBe(false);
+    expect(JSON.stringify(results.at(-1))).toContain("many distinct result lines 23");
+  });
+
+  it("uses each V2 usage report once, including usage that arrives after the next context hook", async () => {
+    const fake = await loadPlugin({ tokenizer: "char", automation: { automaticPruning: false } });
+    const sessionID = "ses_request_calibration";
+    const persistence = new FilePersistence(join(fake.dir, "storage"));
+    const history = [turn(1, true)[0]];
+    await runContext(fake, sessionID, history);
+    const firstEstimate = (await persistence.load(sessionID))!.contextTokenMetrics.pendingCalibration!.baseEstimatedTokens;
+    const first = turn(1, true).slice(1);
+    history.push(...first);
+    await runContext(fake, sessionID, history); // The next request can precede the previous step event.
+    let state = (await persistence.load(sessionID))!;
+    expect(state.tokenCalibration.sampleCount).toBe(0);
+    expect(state.contextTokenMetrics.deferredCalibration).toEqual([
+      { responseMessageId: first[0].id!, baseEstimatedTokens: firstEstimate },
+    ]);
+    const secondEstimate = state.contextTokenMetrics.pendingCalibration!.baseEstimatedTokens;
+    const second = turn(2, true).slice(1);
+    for (const [id, input] of [[first[0].id!, firstEstimate * 2], [second[0].id!, secondEstimate * 2]] as const) {
+      fake.emit({ type: "session.step.ended", data: { sessionID, assistantMessageID: id, tokens: {
+        input, output: 100, reasoning: 0, cache: { read: 0, write: 0 },
+      } } });
+    }
+    history.push(...second);
+    await runContext(fake, sessionID, history);
+    state = (await persistence.load(sessionID))!;
+    expect(state.tokenCalibration.sampleCount).toBe(2);
+    expect(state.tokenCalibration.ratio).toBeCloseTo(2);
+    expect(state.contextTokenMetrics.deferredCalibration).toEqual([]);
+    await runContext(fake, sessionID, history);
+    expect((await persistence.load(sessionID))!.tokenCalibration.sampleCount).toBe(2);
+  });
+
+  it("counts tool schemas and host notices as fixed overhead instead of learning them as a ratio", async () => {
+    const fake = await loadPlugin({ tokenizer: "char", automation: { automaticPruning: false } });
+    const sessionID = "ses_overhead";
+    const persistence = new FilePersistence(join(fake.dir, "storage"));
+    const run = async (messages: V2Message[], tools: Record<string, unknown>) => {
+      const event = { sessionID, agent: "build", model: { id: "gpt-x", providerID: "openai" },
+        system: [{ type: "text", text: "You are a coding agent." }], messages: [...messages], tools, options: {} };
+      await fake.sessionHooks.get("context")!(event);
+      return event.messages;
+    };
+    const [user, assistant, result] = turn(1, true);
+    await run([user], {});
+    const bare = (await persistence.load(sessionID))!.systemPromptTokens;
+
+    const notice = msg({ role: "system", content: [{ type: "text", text: "n".repeat(8_000) }] });
+    const tools = { search: { description: "d".repeat(4_000), input: { type: "object", properties: {} } } };
+    const out = await run([user, assistant, result, notice], tools);
+    const state = (await persistence.load(sessionID))!;
+    expect(state.systemPromptTokens - bare).toBeGreaterThanOrEqual(3_000);
+    expect(state.systemPromptTokens - bare).toBeLessThan(3_100);
+    // Tool results already belong to their assistant entry and are not counted twice.
+    expect(state.contextTokenMetrics.pendingCalibration!.baseEstimatedTokens).toBeLessThan(state.systemPromptTokens + 1_000);
+    expect(out.at(-1)).toBe(notice);
+  });
+
+  it("restarts calibration once for sessions whose ratio still contains uncounted overhead", async () => {
+    const fake = await loadPlugin({ tokenizer: "char", automation: { automaticPruning: false } });
+    const sessionID = "ses_legacy_ratio";
+    const persistence = new FilePersistence(join(fake.dir, "storage"));
+    const legacy = createInitialState(sessionID);
+    delete legacy.calibrationBasis;
+    legacy.tokenCalibration = { ratio: 6.2, sampleCount: 40, modelKey: "openai\u0000gpt-x" };
+    legacy.contextTokenMetrics.modelKey = "openai\u0000gpt-x";
+    await persistence.save(sessionID, legacy);
+    await runContext(fake, sessionID, [turn(1, false)[0]]);
+    const state = (await persistence.load(sessionID))!;
+    expect(state.tokenCalibration).toEqual({ ratio: 1, sampleCount: 0, modelKey: "openai\u0000gpt-x" });
+    expect(state.calibrationBasis).toBe("request");
+  });
+
+  it("escalates per delivered nudge, not per tool-loop request, and not when the nudge cannot fit", async () => {
+    const fake = await loadPlugin({
+      tokenizer: "char", automation: { automaticPruning: false },
+      nudges: { lowerThreshold: 1, midSoftNudge: 1, upperThreshold: 1, safetyCap: 1 },
+    });
+    const sessionID = "ses_request_nudges";
+    const persistence = new FilePersistence(join(fake.dir, "storage"));
+    const streak = async () => (await persistence.load(sessionID))!.nudgeEscalation.ignoredStreak;
+    const history: V2Message[] = [];
+    const last = ESCALATION_STREAK_THRESHOLD + 5;
+    for (let i = 1; i <= last; i++) {
+      const [user, assistant, result] = turn(i, true);
+      history.push(user);
+      const out = await runContext(fake, sessionID, history);
+      expect(JSON.stringify(out.at(-1))).toContain("Context management:");
+      const delivered = await streak();
+      await runContext(fake, sessionID, history);
+      expect(await streak()).toBe(delivered);
+      if (i === last) {
+        expect(delivered).toBeGreaterThanOrEqual(ESCALATION_STREAK_THRESHOLD);
+        expect(JSON.stringify(out.at(-1))).toContain(`${delivered} actionable requests remain unfulfilled`);
+      }
+      history.push(assistant, result);
+      const loop = await runContext(fake, sessionID, history);
+      expect(loop.at(-1)).toBe(result);
+      expect(await streak()).toBe(delivered);
+    }
+    const before = await streak();
+    const oversized = msg({ id: mid((last + 1) * 100), role: "user", content: [{ type: "text", text: "x".repeat(900_000) }] });
+    const out = await runContext(fake, sessionID, [...history, oversized]);
+    expect(JSON.stringify(out.at(-1))).not.toContain("Context status");
+    expect(await streak()).toBe(before);
+  });
+
   it("conforms to the @opencode/plugin Plugin interface", () => {
     const plugin: Plugin.Plugin = createCtxV2Plugin();
     expect(typeof plugin.id).toBe("string");
@@ -202,8 +380,7 @@ describe("opencode v2 plugin binding", () => {
     ] }, context);
     expect(String(rejected.content)).toContain("reversed-range");
     expect(String(rejected.content)).toContain("ctx_compression_status");
-    // Escalation acknowledgements run on a new user turn, not anchored
-    // tool-loop re-feeds (those must retain byte-identical nudge text).
+    // A new request with room for a nudge acknowledges the attempt.
     await runContext(fake, sessionID, [...messages, turn(5, false)[0]]);
     const persistence = new FilePersistence(join(fake.dir, "storage"));
     const state = await persistence.load(sessionID);
@@ -259,6 +436,71 @@ describe("opencode v2 plugin binding", () => {
     expect(out.some(message => message.role === "tool")).toBe(false);
     expect(out.some(message => message.id === mid(100))).toBe(false);
     expect(out.some(message => message.id === mid(410))).toBe(true);
+  });
+
+  it("drops notices a later one replaces once both are compressed, and stops counting them", async () => {
+    const fake = await loadPlugin({ tokenizer: "char", recencyGuardTurns: 1, compressionRecencyRequests: 0, automation: { automaticPruning: true } });
+    const sessionID = "ses_notices";
+    const persistence = new FilePersistence(join(fake.dir, "storage"));
+    const overhead = async () => (await persistence.load(sessionID))!.systemPromptTokens;
+    const date = (label: string) => msg({ role: "system", content: [{ type: "text", text: `Today's date is now: ${label.repeat(4_000)}` }] });
+    const [first, second, third] = [date("a"), date("b"), date("c")];
+    const [user2, assistant2] = turn(2, false);
+    const messages = [...turn(1, true), first, user2, second, assistant2, ...turn(3, false), ...turn(4, false)];
+
+    const untouched = await runContext(fake, sessionID, messages);
+    expect(untouched.filter(message => message.role === "system")).toEqual([first, second]);
+    const before = await overhead();
+
+    const result = await fake.tools.find(tool => tool.name === "compress")!.execute({
+      topic: "Two turns", content: [{ startId: "m0001", endId: "m0004", summary: "## Goal & Framework\nAnswered questions 1 and 2." }],
+    }, { sessionID, messageID: mid(410), agent: "build", id: "call_notices", signal: new AbortController().signal, progress: async () => undefined });
+    expect(String(result.content)).toContain("Compressed 1 target(s)");
+
+    const out = await runContext(fake, sessionID, messages);
+    expect(out.filter(message => message.role === "system")).toEqual([second]);
+    expect(out.find(message => message.role === "system")).toBe(second);
+    const after = await overhead();
+    expect(before - after).toBeGreaterThanOrEqual(1_000);
+    expect(before - after).toBeLessThan(1_100);
+
+    // A newer notice at the tail must not rewrite the cached prefix.
+    const appended = await runContext(fake, sessionID, [...messages, third]);
+    expect(appended.filter(message => message.role === "system")).toEqual([second, third]);
+    expect(JSON.stringify(appended.slice(0, out.length))).toBe(JSON.stringify(out));
+  });
+
+  it("tells the user about a possible problem once the chat is idle, in the parent chat for subagents", async () => {
+    const fake = await loadPlugin({ tokenizer: "char", automation: { automaticPruning: false } });
+    const [child, parent] = ["ses_child", "ses_parent"];
+    fake.ctx.session.get = (async ({ sessionID }: { sessionID: string }) =>
+      ({ id: sessionID, ...(sessionID === child ? { parentID: parent } : {}) })) as never;
+    const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+    const history: V2Message[] = [turn(1, false)[0]];
+    for (let i = 0; i < 6; i++) {
+      await runContext(fake, child, history);
+      fake.emit({ type: "session.step.ended", data: { sessionID: child, assistantMessageID: mid(200 + i), tokens: {
+        input: 10_000, output: 1, reasoning: 0, cache: { read: i === 0 ? 50_000 : 0, write: i === 0 ? 0 : 50_000 },
+      } } });
+      await settle();
+      history.push(...turn(2 + i, true).slice(1));
+    }
+    fake.emit({ type: "session.idle", data: { sessionID: child } });
+    await settle();
+    expect(fake.synthetic).toEqual([]);
+
+    fake.emit({ type: "session.idle", data: { sessionID: parent } });
+    await settle();
+    fake.emit({ type: "session.idle", data: { sessionID: parent } });
+    await settle();
+    expect(fake.synthetic).toHaveLength(1);
+    expect(fake.synthetic[0]).toMatchObject({ sessionID: parent, description: "ctx health", resume: false });
+    expect(String(fake.synthetic[0].text)).toContain("The provider cache was not reused.");
+    expect(String(fake.synthetic[0].text)).toContain("sent the earlier messages unchanged");
+
+    await fake.commands.find(command => command.name === "ctx-health")!.execute({ sessionID: parent, prompt: { text: "" } });
+    expect(fake.synthetic.at(-1)).toMatchObject({ sessionID: parent, description: "/ctx-health", resume: false });
+    expect(String(fake.synthetic.at(-1)!.text)).toContain("1 possible problem in 6 requests");
   });
 
   it("restores exact image and opaque JSON parts through source archive, host compaction and /ctx-decompress with a fresh plan", async () => {

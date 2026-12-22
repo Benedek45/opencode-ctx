@@ -19,11 +19,16 @@
 // a message, so provider metadata (encrypted reasoning, item ids, cache hints)
 // survives untouched.
 import { createHash } from "node:crypto";
+import { isImageMime } from "../opencode/image-parts.js";
 const digest = (text) => createHash("sha256").update(text).digest("hex");
 function compactStash(part, stash) {
     if (part.type === "text" || part.type === "reasoning") {
         const { text: _text, ...extras } = stash.part;
         return { version: 2, template: ["value", { part: extras }] };
+    }
+    if (part.type === "v2-media") {
+        // Asset.toJSON encodes byte sources losslessly. A structured clone loses it.
+        return { version: 1, payload: JSON.parse(JSON.stringify(stash)) };
     }
     if (part.type !== "tool")
         return { version: 1, payload: structuredClone(stash) };
@@ -205,10 +210,39 @@ export function toolContentText(content) {
             return record.text;
         if (record.type === "file") {
             const name = typeof record.name === "string" ? `${record.name} ` : "";
-            return `[file ${name}${String(record.mime ?? "")} ${String(record.uri ?? "")}]`.replace(/\s+\]/, "]");
+            const uri = typeof record.uri === "string" && !record.uri.startsWith("data:") ? record.uri : "";
+            return `[file ${name}${String(record.mime ?? "")} ${uri}]`.replace(/\s+\]/, "]");
         }
         return stringify(item);
     }).join("\n");
+}
+function toolAttachments(content) {
+    if (!Array.isArray(content))
+        return [];
+    return content.flatMap(item => item?.type === "file" && typeof item.mime === "string" && typeof item.uri === "string"
+        ? [{ mime: item.mime, url: item.uri, filename: item.name }] : []);
+}
+function attachToolFiles(state, content) {
+    const attachments = toolAttachments(content);
+    if (state.status === "completed" && attachments.length > 0)
+        state.attachments = attachments;
+}
+/** Older V2 archives embedded file URIs in output text and kept files in the result payload. */
+export function normalizeV2HandoffPart(part) {
+    if (part.type !== "tool")
+        return part;
+    const tool = part;
+    if (tool.state.status !== "completed" || tool.state.attachments?.length)
+        return part;
+    const archive = archivedStash(part);
+    const result = archive?.result?.result;
+    if (result?.type !== "content")
+        return part;
+    const attachments = toolAttachments(result.value);
+    if (attachments.length === 0)
+        return part;
+    return { ...tool, state: { ...tool.state, attachments,
+            output: archive?.output === tool.state.output ? toolContentText(result.value) : tool.state.output } };
 }
 function stringify(value) {
     if (typeof value === "string")
@@ -307,8 +341,15 @@ function defaultMake(fields, template) {
 export function contextToHost(messages, options) {
     const { sessionID, model } = options;
     const projectRoot = options.projectRoot ?? "";
-    const template = messages.find(message => message && typeof message === "object");
-    const make = (fields, base) => defaultMake(fields, base ?? template);
+    const make = (fields, base) => {
+        const template = base ?? messages.find(message => message?.role === fields.role) ?? messages[0];
+        const content = fields.content;
+        const ctor = template?.constructor;
+        if (ctor && "ast" in ctor && options.decodeMediaMessage && content.some(part => part.type === "media" && typeof part.media?.inline !== "function")) {
+            return options.decodeMediaMessage(ctor, JSON.parse(JSON.stringify(fields)));
+        }
+        return defaultMake(fields, template);
+    };
     const entries = [];
     const passthrough = [];
     const origins = new Map();
@@ -385,6 +426,7 @@ export function contextToHost(messages, options) {
                 if (inline) {
                     const state = toolResultState(inline);
                     tool.state = toolState(state.status, input, state.output, tool.tool, lastCreated);
+                    attachToolFiles(tool.state, inline.result?.value);
                     Object.assign(stash.get(partId), { result: inline, resultInline: true, output: state.output });
                 }
                 else {
@@ -419,13 +461,16 @@ export function contextToHost(messages, options) {
             const tool = parts[position];
             const state = toolResultState(result);
             tool.state = toolState(state.status, tool.state.input, state.output, tool.tool, lastCreated);
+            attachToolFiles(tool.state, result.result?.value);
             Object.assign(stash.get(tool.id), { result, resultMessage: candidate, output: state.output });
             consumed.add(next);
             group.push(candidate);
         }
         const tokens = options.tokensFor?.(id);
         const entry = {
-            info: assistantInfo(id, sessionID, createdFor(id), lastUserId, model, tokens, projectRoot),
+            info: assistantInfo(id, sessionID, createdFor(id), lastUserId, model, tokens, projectRoot, {
+                ctxInFlight: content.length === 0 || content.every(part => (part.type === "text" || part.type === "reasoning") && typeof part.text === "string" && !part.text.trim()),
+            }),
             parts,
         };
         entries.push(entry);
@@ -495,6 +540,8 @@ function rebuildEntry(entry, origin, plan) {
     const role = entry.info.role === "assistant" ? "assistant" : "user";
     const content = [];
     const toolMessages = [];
+    const originalContent = template?.content;
+    const inlinePositions = new Map();
     for (const part of entry.parts) {
         const stashed = plan.stash.get(part.id) ?? archivedStash(part);
         if (part.type === "text" || part.type === "reasoning") {
@@ -518,18 +565,32 @@ function rebuildEntry(entry, origin, plan) {
             if (!result)
                 continue;
             if (stashed?.resultInline) {
+                if (stashed.result && originalContent?.includes(stashed.result)) {
+                    inlinePositions.set(result, originalContent.indexOf(stashed.result));
+                }
                 content.push(result);
             }
-            else if (stashed?.resultMessage && result === stashed.result) {
-                toolMessages.push(stashed.resultMessage);
-            }
             else {
-                toolMessages.push(plan.make({ role: "tool", content: [result] }, stashed?.resultMessage ?? template));
+                const resultMessage = stashed?.resultMessage;
+                const index = resultMessage && origin ? origin.messages.indexOf(resultMessage) : -1;
+                const resultContent = resultMessage?.content.map(part => part === stashed?.result ? result : part) ?? [result];
+                const message = resultMessage && result === stashed?.result ? resultMessage
+                    : plan.make({ ...resultMessage, role: "tool", content: resultContent }, resultMessage ?? template);
+                toolMessages.push({ index: index < 0 ? Number.POSITIVE_INFINITY : index, message });
             }
             continue;
         }
         if (part.type === "compaction")
             continue;
+        if (part.type === "file") {
+            const file = part;
+            const inline = typeof file.url === "string" && /^data:[^;,]+;base64,(.*)$/is.exec(file.url);
+            if (isImageMime(file.mime) && inline) {
+                content.push({ type: "media", ...(file.filename ? { filename: file.filename } : {}),
+                    media: { source: { type: "base64", mediaType: file.mime, data: inline[1] } } });
+                continue;
+            }
+        }
         // Opaque V2 parts (media, provider compaction, effort, ...) pass through unchanged.
         if (stashed?.part)
             content.push(stashed.part);
@@ -537,6 +598,15 @@ function rebuildEntry(entry, origin, plan) {
             throw new Error(`V2 recovery payload unavailable for ${part.id} (${part.type})`);
     }
     const messages = [];
+    if (inlinePositions.size > 0) {
+        // Keep inline results at their original positions relative to other parts.
+        const inline = content.filter(part => inlinePositions.has(part));
+        const other = content.filter(part => !inlinePositions.has(part));
+        inline.sort((left, right) => inlinePositions.get(left) - inlinePositions.get(right));
+        for (const result of inline)
+            other.splice(inlinePositions.get(result), 0, result);
+        content.splice(0, content.length, ...other);
+    }
     if (content.length > 0) {
         const fields = { id: entry.info.id, role, content };
         if (template?.metadata !== undefined)
@@ -547,7 +617,7 @@ function rebuildEntry(entry, origin, plan) {
             fields.native = template.native;
         messages.push(plan.make(fields, template));
     }
-    messages.push(...toolMessages);
+    messages.push(...toolMessages.sort((left, right) => left.index - right.index).map(({ message }) => message));
     return messages;
 }
 function rebuildToolResult(tool, stashed) {
@@ -556,6 +626,32 @@ function rebuildToolResult(tool, stashed) {
         return undefined;
     const output = state.status === "completed" ? state.output : state.error;
     if (stashed?.result && stashed.result.id === tool.callID) {
+        if (state.status === "completed" && state.attachments?.length) {
+            const descriptions = new Map(state.ctxImageDescriptions?.map(image => [image.attachmentIndex, image.description]));
+            if (output === stashed.output && descriptions.size === 0)
+                return stashed.result;
+            const original = stashed.result.result;
+            const originalContent = original?.type === "content" && Array.isArray(original.value) ? original.value : [];
+            let fileIndex = 0;
+            const files = originalContent.flatMap(item => {
+                if (item?.type !== "file" || typeof item.uri !== "string" || typeof item.mime !== "string") {
+                    return output === stashed.output ? [item] : [];
+                }
+                const description = descriptions.get(fileIndex++);
+                return description === undefined ? [item] : [{ type: "text", text: description }];
+            });
+            if (!fileIndex) {
+                state.attachments.forEach((file, index) => {
+                    const description = descriptions.get(index);
+                    files.push(description === undefined
+                        ? { type: "file", uri: file.url, mime: file.mime, name: file.filename }
+                        : { type: "text", text: description });
+                });
+            }
+            if (output !== stashed.output || originalContent.length === 0)
+                files.unshift({ type: "text", text: output });
+            return { ...stashed.result, result: { type: "content", value: files } };
+        }
         if (output === stashed.output)
             return stashed.result;
         return { ...stashed.result, result: { type: "text", value: output } };
@@ -569,7 +665,7 @@ function rebuildToolResult(tool, stashed) {
 }
 /**
  * Map persisted V2 session history (`session.context`) onto V1 host entries for
- * the handoff/remote-capture readers. Ids, tool call ids and tool output text
+ * the handoff reader. Ids, tool call ids and tool output text
  * match {@link contextToHost} so durable state keyed by them stays consistent.
  */
 export function sessionHistoryToHost(history, sessionID, projectRoot = "") {
@@ -589,10 +685,15 @@ export function sessionHistoryToHost(history, sessionID, projectRoot = "") {
         if (!text && !files)
             return;
         const parts = text ? [{ id: `${message.id}:0`, sessionID, messageID: message.id, type: "text", text }] : [];
-        // Native prompt file descriptors are not model-level media parts. Preserve
-        // them as an explicit unsupported record: handoff must reject, not omit files.
-        if (files)
-            parts.push({ id: `${message.id}:files`, sessionID, messageID: message.id, type: "v2-history-files", files: structuredClone(files) });
+        files?.forEach((file, index) => {
+            const base = { id: `${message.id}:file:${index}`, sessionID, messageID: message.id };
+            if (typeof file?.mime === "string" && typeof file.data === "string") {
+                parts.push({ ...base, type: "file", mime: file.mime, url: `data:${file.mime};base64,${file.data}`, filename: file.name });
+            }
+            else {
+                parts.push({ ...base, type: "v2-history-files", files: [structuredClone(file)] });
+            }
+        });
         if (compaction)
             parts.push({ id: `${message.id}:compaction`, sessionID, messageID: message.id, type: "compaction", auto: true });
         entries.push({ info: userInfo(message.id, sessionID, createdFor(message), lastModel), parts });
@@ -667,6 +768,7 @@ export function sessionHistoryToHost(history, sessionID, projectRoot = "") {
                     let hostState;
                     if (state.status === "completed") {
                         hostState = toolState("completed", input, toolContentText(state.content), name, created);
+                        attachToolFiles(hostState, state.content);
                     }
                     else if (state.status === "error") {
                         hostState = toolState("error", input, errorText(state.error), name, created);

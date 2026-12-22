@@ -6,8 +6,24 @@
 // already been parsed into a plain object. We read the "ctx" key from the plugin
 // options (if present) and merge it with the defaults.
 import { resolveConfig } from "../../core/config.js";
-import { CACHE_MODEL_DEEPSEEK } from "../../core/defaults.js";
+import { CACHE_MODEL_ANTHROPIC, CACHE_MODEL_DEEPSEEK, CACHE_MODEL_OPENAI } from "../../core/defaults.js";
 import { DEFAULT_SESSION_CACHE } from "./session-cache.js";
+export function validateMonitor(value) {
+    const result = { enabled: true, notify: true };
+    if (value === undefined)
+        return result;
+    const options = record(value, "ctx.monitor");
+    rejectUnknown(options, Object.keys(result), "ctx.monitor");
+    for (const key of ["enabled", "notify"]) {
+        const setting = options[key];
+        if (setting === undefined)
+            continue;
+        if (typeof setting !== "boolean")
+            throw new Error(`ctx.monitor.${key} must be boolean`);
+        result[key] = setting;
+    }
+    return result;
+}
 export function validateSummaryWorker(value) {
     const result = { enabled: false, model: "", timeoutMs: 60_000, cleanupTimeoutMs: 5_000,
         maxInputTokens: 32_000, maxOutputTokens: 4_000, minIntervalMs: 60_000,
@@ -120,7 +136,7 @@ export function buildCoreConfig(sessionId, options, modelContextLimit, providerI
     pluginLayer.modelContextLimit = modelContextLimit;
     const providerOverrides = validateLayer(options.providers?.[providerID], `ctx.providers.${providerID}`);
     const providerLayer = {
-        cacheModel: selectCacheModel(providerID),
+        cacheModel: selectCacheModel(providerID, _modelID),
         ...(providerOverrides ?? {}),
     };
     const modelLayer = validateLayer(options.models?.[_modelID], `ctx.models.${_modelID}`);
@@ -376,12 +392,18 @@ export function validateRuntimeConfig(value) {
  * object whose provider id is absent, and `providerID.includes(...)` on a
  * non-string would throw — which must never happen in a read-only hook.
  */
-function selectCacheModel(providerID) {
+function selectCacheModel(providerID, modelID) {
     // opencode-go / DeepSeek: automatic-free, long TTL, high R
     if (typeof providerID === "string" && (providerID === "opencode-go" || providerID.includes("deepseek"))) {
         return CACHE_MODEL_DEEPSEEK;
     }
-    // Default: automatic-free with R=1 (conservative)
+    // Claude and GPT models are recognised by model id too, for gateway providers.
+    const model = typeof modelID === "string" ? modelID.toLowerCase() : "";
+    if (providerID === "anthropic" || model.includes("claude"))
+        return CACHE_MODEL_ANTHROPIC;
+    if (providerID === "openai" || /(^|\/)gpt-/.test(model))
+        return CACHE_MODEL_OPENAI;
+    // Unknown provider: R=1, no cache to protect
     return { type: "automatic-free", R: 1, effectiveTtlSeconds: 3600 };
 }
 /**

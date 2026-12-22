@@ -12,6 +12,12 @@
       "optionalDependencies": {
         "@anthropic-ai/tokenizer": "^0.0.4",
       },
+      "peerDependencies": {
+        "effect": ">=4.0.0",
+      },
+      "optionalPeers": [
+        "effect",
+      ],
     },
   },
   "packages": {

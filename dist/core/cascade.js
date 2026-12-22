@@ -7,7 +7,7 @@
 // critically full / gate off / cost-ROI formula positive for candidate savings).
 // observationMask has its own cost-ROI gate.
 import { runDedup } from "./strategies/dedup.js";
-import { runStaleError } from "./strategies/staleError.js";
+import { DEFAULT_STALE_ERROR_TURNS, runStaleError } from "./strategies/staleError.js";
 import { runNearDupe, estimateNearDupeSavings, upgradeNearDupeDecisions } from "./strategies/nearDupe.js";
 import { runObservationMask } from "./strategies/observationMask.js";
 import { shouldTriggerMasking } from "./budget.js";
@@ -168,7 +168,6 @@ function estimateDedupStaleSavings(messages, currentTurn, config, state) {
         }
     }
     // Stale-error: sum input sizes of stale errored calls not already decided.
-    const DEFAULT_STALE_ERROR_TURNS = 3;
     for (const msg of messages) {
         if (msg.isIgnored)
             continue;

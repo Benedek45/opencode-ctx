@@ -100,6 +100,8 @@ export declare class FilesystemContentStore implements ContentStore {
     }>>;
     private writeManyExclusive;
     get(id: string): Promise<ContentRecord | undefined>;
+    /** Ids without a blob file. Stats only: no index, write queue or repair. */
+    missingBlobs(ids: readonly string[]): Promise<string[]>;
     private getExclusive;
     delete(id: string): Promise<boolean>;
     private deleteExclusive;

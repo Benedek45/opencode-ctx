@@ -7,10 +7,10 @@
 //   - per-assistant provider usage (V1 `info.tokens`)  ← `session.step.ended` events
 //   - model context limits (V1 `Provider.Model.limit`) ← `ctx.model.list()`
 //   - a read-only V1 `PluginInput` facade (`client.session.get/messages/status`,
-//     `client.config.get`, `client.provider.list`) for the handoff host reader,
-//     remote-context bridge and control-plane ownership checks.
+//     `client.config.get`, `client.provider.list`) for the handoff host reader
+//     and control-plane ownership checks.
 
-import { sessionHistoryToHost, type V2ModelRef, type V2SessionMessage, type V2TokenUsage } from "./map.js";
+import { normalizeV2HandoffPart, sessionHistoryToHost, type V2ModelRef, type V2SessionMessage, type V2TokenUsage } from "./map.js";
 
 /** Structural subset of the V2 plugin `Context` used by this adapter. */
 export interface V2PluginContextLike {
@@ -188,6 +188,12 @@ export class V2HostRuntime {
     }
   }
 
+  /** Parent of a subagent session; undefined for a chat the user opened. */
+  async parentOf(sessionID: string): Promise<string | undefined> {
+    const info = unwrapData(await this.ctx.session.get({ sessionID })) as { parentID?: unknown } | undefined;
+    return typeof info?.parentID === "string" && info.parentID ? info.parentID : undefined;
+  }
+
   private setStatus(sessionID: string, status: StatusType): void {
     this.observedStatuses.delete(sessionID);
     this.observedStatuses.add(sessionID);
@@ -335,6 +341,7 @@ export class V2HostRuntime {
       worktree: this.projectRoot,
       project: this.ctx.location.project,
       client: { session, config, provider },
+      normalizeHandoffPart: normalizeV2HandoffPart,
       ...(workerSession ? { workerStatus: (id: string) => runtime.workerStatus(id) ?? "unknown" } : {}),
     };
   }

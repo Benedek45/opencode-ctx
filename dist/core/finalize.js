@@ -33,10 +33,10 @@ function injectRefTag(msg) {
     // response. Skipping empty parts also correctly tags messages whose first text
     // part is blank but which carry content in a later part.
     const idx = msg.parts.findIndex(p => p.type === "text" && p.text.trim() !== "");
-    if (idx === -1)
-        return msg;
-    const part = msg.parts[idx];
     const tag = `<ctx-message-id>${msg.ref}</ctx-message-id>`;
+    if (idx === -1)
+        return msg.parts.some(part => part.type === "image") ? { ...msg, imageRefTag: tag } : msg;
+    const part = msg.parts[idx];
     // Defensive idempotency: if a leading tag survived (it shouldn't — tagging
     // strips inbound tags), drop it before prepending the authoritative one.
     const existing = part.text.replace(/^<ctx-message-id\b[^>]*>[\s\S]*?<\/ctx-message-id>\n?/i, "");

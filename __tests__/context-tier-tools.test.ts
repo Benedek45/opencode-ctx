@@ -25,6 +25,11 @@ import type { Persistence } from "../services/persistence.js";
 import { CharTokenizer } from "../services/tokenizer.js";
 import type { BlockMetadata, CoreState } from "../types/state.js";
 import { createInitialState } from "../types/state.js";
+import { applyNeutral, toNeutral } from "../adapters/opencode/map.js";
+import { applyDecisions } from "../core/applyDecisions.js";
+import { runFinalize } from "../core/finalize.js";
+import { activateCompressionBlock, deactivateCompressionBlock } from "../core/compress/reversible.js";
+import { planCompressionBatch } from "../core/compress/transaction.js";
 
 function entry(id: string, sessionId = "s", text = id): HostMessageEntry {
   return {
@@ -130,6 +135,67 @@ function harness(options: {
 }
 
 describe("compression transaction dual archives", () => {
+  it("replaces selected image parts in place, archives exact originals and restores nested image blocks", async () => {
+    const source = entry("m1", "s", "Keep this caption.");
+    const image = (index: number, data: string) => ({
+      id: `image${index}`, type: "file", mime: "image/png", filename: `image${index}.png`,
+      url: `data:image/png;base64,${data}`, sessionID: "s", messageID: "m1",
+    });
+    const first = image(1, "YQ==");
+    const second = image(2, "Yg==");
+    source.parts.push(first, second, { ...source.parts[0], id: "after", text: "After the images." });
+    const h = harness({ entries: [source, entry("m2")] });
+    const compress = buildCompressMessageTool(h.deps);
+    const result = await compress.execute({ content: [{ messageId: "m1", images: [{ index: 2, description: "A plot rises." }] }] }, context());
+    expect(result).toMatchObject({ metadata: { blockIds: ["b1"] } });
+    const state = h.getState();
+    const block = state.blockRegistry.get("b1")!;
+    expect(await loadCompressionSource(h.store, block.durableSourceRef!, "s", "b1", ["m1"])).toEqual([source]);
+    expect(await loadCompressionSummary(h.store, block.durableSummaryRef!, "s", "b1")).toBe("[Image 2 description] A plot rises.");
+    const rebuild = (candidate: CoreState) => applyNeutral([source], runFinalize(applyDecisions(toNeutral([source]), candidate)));
+    const projected = rebuild(state)[0];
+    expect(projected.parts).toMatchObject([
+      { type: "text", text: "Keep this caption." }, first,
+      { type: "text", text: "[Image 2 description] A plot rises." },
+      { type: "text", text: "After the images." },
+    ]);
+    expect(projected).toEqual(rebuild(state)[0]);
+    expect(rebuild(deactivateCompressionBlock(state, "b1")!.state)[0].parts[2]).toEqual(second);
+    expect((await compress.execute({ content: [{ messageId: "m1", images: [{ index: 1, description: "A second plot." }] }] }, context()) as { output: string }).output)
+      .toContain("restore its image block");
+    const parent = await buildCompressTool(h.deps).execute({ topic: "Fixture", content: [{ startId: "m1", endId: "m1", summary: "Caption and figures." }] }, context());
+    expect(parent).toMatchObject({ metadata: { blockIds: ["b2"] } });
+    const nested = h.getState();
+    expect(nested.blockRegistry.get("b2")?.includedBlockIds).toEqual(["b1"]);
+    const restored = deactivateCompressionBlock(nested, "b2")!.state;
+    expect(rebuild(restored)[0]).toEqual(projected);
+    expect(activateCompressionBlock(restored, "b2")?.state.blockRegistry.get("b1")?.consumed).toBe(true);
+
+    const deactivated = deactivateCompressionBlock(restored, "b1")!.state;
+    expect(activateCompressionBlock(deactivated, "b2")?.state.blockRegistry.get("b2")?.active).toBe(true);
+  });
+
+  it("rejects recent, non-image, missing, duplicate and blank image targets before mutation", () => {
+    const state = createInitialState("s");
+    const source = entry("m1");
+    source.parts.push({ id: "image", type: "file", mime: "image/png", url: "data:image/png;base64,YQ==", sessionID: "s", messageID: "m1" });
+    const messages = toNeutral([source, entry("m2")]);
+    const config = buildDefaultConfig("s");
+    const tokenizer = new CharTokenizer();
+    const plan = (messageRef: string, images: NonNullable<Parameters<typeof planCompressionBatch>[0]["requests"][0]["images"]>) =>
+      planCompressionBatch({ messages, state, config, tokenizer, requests: [{ mode: "message", topic: "Images", messageRef, images }] });
+    const code = (result: ReturnType<typeof plan>) => result.ok ? undefined : result.errors[0]?.code;
+    expect(code(plan("m1", [{ index: 1, description: "Pixel" }]))).toBe("recent-range");
+    config.compressionRecencyRequests = 0;
+    for (const [ref, indexes, text] of [
+      ["m1", [2], "Pixel"], ["m1", [1, 1], "Pixel"], ["m1", [1], " "], ["m2", [1], "Pixel"],
+    ] as const) {
+      expect(code(plan(ref, indexes.map(index => ({ index, description: text }))))).toBe("invalid-image");
+    }
+    expect(code(plan("missing", [{ index: 1, description: "Pixel" }]))).toBe("missing-target");
+    expect(state.blockRegistry.size).toBe(0);
+  });
+
   it("exposes model-directed tier fields on both compression tools", () => {
     const h = harness();
     for (const tool of [buildCompressTool(h.deps), buildCompressMessageTool(h.deps)]) {
