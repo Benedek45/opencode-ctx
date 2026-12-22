@@ -29,12 +29,12 @@ import {
 } from "./nudges.js";
 import { isRealAssistant, isRealUser } from "./requests.js";
 import { runFinalize } from "./finalize.js";
-import { estimateContextTokens, estimateMessageTokens } from "./tokens.js";
+import { estimateContextTokens, estimateMessageTokens, resolveThreshold } from "./tokens.js";
 import { runStateGc } from "./stateGc.js";
 import { selectCompressRange } from "./compress/execute.js";
 import { applyManualOverrides } from "./manualOverrides.js";
 import { hasPendingProjectionRewrite, recordProjectionEdit } from "./projectionEdits.js";
-import { applyTierDemotions, expireTemporaryRetrievals, planTierDemotions } from "./contextTiers.js";
+import { applyTierDemotions, expireTemporaryRetrievals, planEmergencyDemotions, planTierDemotions } from "./contextTiers.js";
 import { cachePruneAllowed, isColdCache } from "./budget/costRoi.js";
 import { planCompressionCandidates } from "./compress/eligibility.js";
 import { upgradeNearDupeDecisions } from "./strategies/nearDupe.js";
@@ -293,17 +293,34 @@ export function runPipeline(
   // context is near the limit (config.hardCap, default "92%"): force-mask tool
   // outputs, then drop the oldest whole messages, so a request can never exceed
   // the provider's real context limit even if the model ignored every nudge.
+  let beforeHardCap = afterEscalation;
+  let digestsRetired = false;
+  const capSystemTokens = (config.systemPromptTokens || 0)
+    + (automaticPruning ? emergencyDigestReserve(messages, afterEscalation, state, config, tokenizer) : 0);
+  if (automaticPruning && config.contextTiers.enabled && (input.resumeHardCap === true
+    || estimateContextTokens(afterEscalation, tokenizer) + capSystemTokens
+      > resolveThreshold(config.hardCap, config.modelContextLimit))) {
+    // The cap rewrites the prompt anyway. Retire old digests before cutting more
+    // of the conversation; their blocks and archives stay individually restorable.
+    const demotions = applyTierDemotions(state, planEmergencyDemotions(state, tokenizer, config.modelContextLimit));
+    if (demotions.changedBlockIds.length > 0) {
+      recordProjectionEdit(state, demotions.effectiveMessageIds, demotions.cutIds);
+      prefixRewritePending = true;
+      digestsRetired = true;
+      beforeHardCap = applyDecisions(fullAfterCascade, state, projectionOptions);
+    }
+  }
   const hardCapResult = automaticPruning
     ? runHardCap(
-        afterEscalation,
+        beforeHardCap,
         state.currentTurn,
-        { ...config, systemPromptTokens: (config.systemPromptTokens || 0)
-          + emergencyDigestReserve(messages, afterEscalation, state, config, tokenizer) },
+        { ...config, systemPromptTokens: capSystemTokens },
         state,
         workspaceDir,
         tokenizer,
         nowMs,
         messages,
+        input.resumeHardCap === true ? "resume" : digestsRetired ? "continue" : "start",
       )
     : {
         messages: afterEscalation,
@@ -384,6 +401,7 @@ export function runPipeline(
         tokenizer,
         nowMs,
         messages,
+        input.resumeHardCap === true ? "resume" : "start",
       )
     : {
         messages: afterOverrides,
@@ -576,6 +594,7 @@ export function runPipeline(
     emergencyRequests: automaticPruning
       ? emergencyRequests(messages, state, config, tokenizer, { deferSilent: input.deferSilentEmergency === true })
       : [],
+    hardCapFired: digestsRetired || hardCapResult.fired || emergencyCapResult.fired,
     compressionCandidates,
     projectionEdit,
     telemetryEvents: [], // events are streamed via emit callback; array is for callers without a callback

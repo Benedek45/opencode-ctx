@@ -55,6 +55,8 @@ export interface PipelineResult {
   compressRequests: CompressRequest[];
   /** Mechanical digests requiring a durable adapter transaction before delivery. */
   emergencyRequests: import("../core/compress/transaction.js").CompressionRequest[];
+  /** A policy or provider cap pass reduced the context in this run. */
+  hardCapFired: boolean;
   /** Validator-compatible, advisory candidates for nudges/tools/worker scheduling. */
   compressionCandidates?: import("../core/compress/eligibility.js").CompressionCandidateReport;
   /**
@@ -84,4 +86,10 @@ export interface PipelineInput {
   } | null;
   /** Leave silently dropped legacy runs unconverted for now (adapter storage is busy). */
   deferSilentEmergency?: boolean;
+  /**
+   * The preview run of this request fired a cap pass and its spans were committed
+   * as blocks. The preview's tool masks were discarded with its state, so the cap
+   * passes finish the cut instead of leaving it for the next request.
+   */
+  resumeHardCap?: boolean;
 }

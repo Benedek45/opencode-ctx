@@ -912,6 +912,7 @@ export async function CtxPlugin(
       pipelineResult = runPipeline({
         messages: neutralMessages, state: data.state, config: data.config,
         nowMs: Date.now(), injectContextStatus: true, request, deferSilentEmergency,
+        resumeHardCap: pipelineResult.hardCapFired,
       }, { tokenizer: data.tokenizer, workspaceDir: resolveWorkspaceDir(sessionId), telemetry });
     } else {
       for (const event of previewEvents) telemetry(event);

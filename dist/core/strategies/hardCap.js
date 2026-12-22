@@ -14,6 +14,10 @@
 //             blocks. Until the adapter commits them, visible gap notices replace
 //             the spans. The adapter retries uncommitted spans on the next request.
 //
+// Every cut rewrites the prompt, so a pass that fires frees space down to
+// HARD_CAP_RELEASE_RATIO of the cap. Stopping at the cap itself would let the
+// next tool result trigger another cut and another full resend.
+//
 // Decisions persist in state (maskDecisions via Phase 1; hardCapDroppedIds via
 // Phase 2) so applyDecisions re-applies them every turn under the re-fed history.
 import { defaultTokenizer } from "../../services/tokenizer.js";
@@ -25,15 +29,35 @@ import { recordProjectionEdit } from "../projectionEdits.js";
 import { compressionRequestAges } from "../compress/transaction.js";
 import { isRealAssistant, isRealUser } from "../requests.js";
 /**
+ * Share of the cap a firing pass reduces the context to. With the default 92%
+ * cap this is about 78% of the window, below the safety nudge, so the model is
+ * asked to compress before the cap can fire again.
+ */
+export const HARD_CAP_RELEASE_RATIO = 0.85;
+/**
+ * Always-protected tools whose old calls an emergency block may still cover. The
+ * change is on disk, the digest names the file and the original is archived. As
+ * barriers they left coding loops with nothing to remove but fragments.
+ */
+const REMOVABLE_FILE_TOOLS = new Set(["edit", "write"]);
+/**
  * Force context under config.hardCap. No-op unless the estimated context exceeds
  * the cap, so on roomy windows (the common case) this never touches anything.
  */
 export function runHardCap(messages, currentTurn, config, state, workspaceDir, tokenizer = defaultTokenizer, nowMs = 0, 
 /** Exact pre-mask originals, so required protected content is never digested from placeholders. */
-sourceMessages = messages) {
+sourceMessages = messages, 
+/**
+ * "resume" finishes a cut whose spans were just committed as blocks: mask down
+ * to the release level even below the cap, but remove further spans only above
+ * it. "continue" follows a step that already rewrote the prompt because the cap
+ * was reached: free space down to the release level in the same rewrite.
+ */
+pass = "start") {
     const hardCapTokens = resolveThreshold(config.hardCap, config.modelContextLimit);
+    const releaseTokens = Math.floor(hardCapTokens * HARD_CAP_RELEASE_RATIO);
     let current = estimateContextTokens(messages, tokenizer) + (config.systemPromptTokens || 0);
-    if (!Number.isFinite(hardCapTokens) || current <= hardCapTokens) {
+    if (!Number.isFinite(hardCapTokens) || current <= (pass === "start" ? hardCapTokens : releaseTokens)) {
         return {
             messages,
             tokensSaved: 0,
@@ -67,7 +91,7 @@ sourceMessages = messages) {
     current = estimateContextTokens(working, tokenizer) + (config.systemPromptTokens || 0);
     // ── Phase 2: oldest contiguous spans, with digest overhead reserved ──
     let droppedCount = 0;
-    if (current > hardCapTokens) {
+    if (current > (pass === "resume" ? hardCapTokens : releaseTokens)) {
         const keepRecentRequests = Math.max(config.recencyGuardTurns, 4);
         const latestUserId = [...sourceMessages].reverse().find(message => !message.isIgnored && isRealUser(message))?.id;
         const positionalAges = working.some(message => isRealAssistant(message) && message.turn === undefined)
@@ -83,7 +107,7 @@ sourceMessages = messages) {
                 || m.id === latestUserId
                 || (isRealAssistant(m) && (requestTurn === undefined ? positionalAges?.get(m.id) ?? 0 : currentTurn - requestTurn) < keepRecentRequests)
                 || m.isManualReplacement || m.id.startsWith("__")
-                || m.parts.some(p => p.type === "tool" && (isAlwaysProtected(p.tool) || p.status === "pending" || p.status === "running"))) {
+                || m.parts.some(p => p.type === "tool" && ((isAlwaysProtected(p.tool) && !REMOVABLE_FILE_TOOLS.has(p.tool)) || p.status === "pending" || p.status === "running"))) {
                 flush();
                 continue;
             }
@@ -99,7 +123,7 @@ sourceMessages = messages) {
         const changedIds = [];
         const originals = new Map(sourceMessages.map(m => [m.id, m]));
         for (const indices of runs) {
-            if (current <= hardCapTokens)
+            if (current <= releaseTokens)
                 break;
             const costs = [0];
             for (const idx of indices)
@@ -109,12 +133,12 @@ sourceMessages = messages) {
             let saved = saving(length);
             if (saved <= 0)
                 continue;
-            if (current - saved <= hardCapTokens) {
+            if (current - saved <= releaseTokens) {
                 // O(log n) digest construction rather than quadratic reserialization.
                 let low = 1, high = length;
                 while (low < high) {
                     const mid = Math.floor((low + high) / 2);
-                    if (current - saving(mid) <= hardCapTokens)
+                    if (current - saving(mid) <= releaseTokens)
                         high = mid;
                     else
                         low = mid + 1;

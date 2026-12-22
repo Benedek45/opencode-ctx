@@ -203,9 +203,61 @@ export function applyDirectedTierSelection(state: CoreState, plan: DirectedTierP
   return { changedBlockIds, effectiveMessageIds: [...effective], cutIds: [...cuts] };
 }
 
-function catalogEntry(block: BlockMetadata): string {
-  const sourceCount = (block.effectiveMessageIds ?? block.sourceMessageIds ?? []).length;
-  return `${block.blockId} | ${block.topic ?? "legacy"} | turn ${block.createdAtTurn ?? 0} | ${sourceCount} sources`;
+/** Share of the model window that emergency digests may keep once the cap fires. */
+export const EMERGENCY_WARM_SHARE = 0.02;
+
+/**
+ * Older emergency digests to move COLD when the hard cap fires. Digests are
+ * mechanical, so nothing else ever retires them; in a long session they fill the
+ * space each cut frees. The newest ones stay, as do digests somebody promoted.
+ */
+export function planEmergencyDemotions(
+  state: CoreState,
+  tokenizer: Tokenizer,
+  modelContextLimit: number,
+): TierDemotionPlan {
+  const budget = modelContextLimit * EMERGENCY_WARM_SHARE;
+  const blockIds: string[] = [];
+  let kept = 0;
+  for (const block of selectActiveRootBlocks(state).reverse()) {
+    if (block.origin !== "emergency" || (block.projectionTier ?? "warm") !== "warm") continue;
+    if (!block.durableSourceRef || !block.durableSummaryRef) continue;
+    if ((block.updatedAtTurn ?? 0) > (block.createdAtTurn ?? 0)) continue;
+    kept += tokenizer.countTokens(block.summaryText ?? "");
+    if (kept > budget) blockIds.push(block.blockId);
+  }
+  return { blockIds: blockIds.reverse() };
+}
+
+function sourceCount(block: BlockMetadata): number {
+  return (block.effectiveMessageIds ?? block.sourceMessageIds ?? []).length;
+}
+
+/** One catalog line; `group` is newest first and holds consecutive block IDs. */
+function catalogEntry(group: BlockMetadata[]): string {
+  const newest = group[0];
+  const oldest = group[group.length - 1];
+  const topic = newest.topic ?? "legacy";
+  if (group.length === 1) {
+    return `${newest.blockId} | ${topic} | turn ${newest.createdAtTurn ?? 0} | ${sourceCount(newest)} sources`;
+  }
+  const sources = group.reduce((sum, block) => sum + sourceCount(block), 0);
+  return `${oldest.blockId}..${newest.blockId} | ${topic} | turns ${oldest.createdAtTurn ?? 0}-${newest.createdAtTurn ?? 0} | ${group.length} blocks, ${sources} sources`;
+}
+
+/** Emergency blocks share one topic, so runs of consecutive IDs share one line. */
+function catalogGroups(cold: BlockMetadata[]): BlockMetadata[][] {
+  const groups: BlockMetadata[][] = [];
+  for (const block of cold) {
+    const group = groups[groups.length - 1];
+    const previous = group?.[group.length - 1];
+    if (previous && previous.origin === "emergency" && block.origin === "emergency"
+      && previous.topic === block.topic
+      && numericBlockId(previous.blockId) === numericBlockId(block.blockId) + 1) {
+      group.push(block);
+    } else groups.push([block]);
+  }
+  return groups;
 }
 
 /**
@@ -228,15 +280,15 @@ export function buildColdCatalog(
   const prefix = "Cold context catalog:";
   const selected: string[] = [];
   const selectedBlockIds: string[] = [];
-  for (const block of cold) {
-    const candidate = [...selected, catalogEntry(block)];
+  for (const group of catalogGroups(cold)) {
+    const candidate = [...selected, catalogEntry(group)];
     const text = `${prefix}\n${candidate.join("\n")}`;
     if (counter.countTokens(text) <= cap) {
       selected.push(candidate.at(-1)!);
-      selectedBlockIds.push(block.blockId);
+      selectedBlockIds.push(...group.map(block => block.blockId));
     }
   }
-  let overflow = cold.length - selected.length;
+  const overflow = cold.length - selectedBlockIds.length;
   let text = selected.length ? `${prefix}\n${selected.join("\n")}` : "";
   if (overflow > 0) {
     const withOverflow = `${text || prefix}\n+${overflow} more cold blocks`;

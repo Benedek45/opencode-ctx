@@ -159,7 +159,7 @@ export interface CoreConfig {
    * Hard cap: when estimated context exceeds this, a mechanical, model-independent
    * compaction is FORCED (force-mask tool outputs, then drop oldest whole messages)
    * so a request stays below the provider's real context limit even if the model
-   * ignored every nudge. Skipped when automation.automaticPruning is false.
+   * ignored every nudge. A firing cap cuts to 85% of this value. Skipped when automation.automaticPruning is false.
    * Absolute token count or "X%" of modelContextLimit; should sit above safetyCap.
    * Default: "92%".
    */

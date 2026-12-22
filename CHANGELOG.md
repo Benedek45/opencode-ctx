@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.7
+
+- When the hard cap fires, cut the context to 85% of the cap instead of just below it.
+  The next tool result used to push the chat over again, so a long tool loop could
+  rewrite and resend the whole prompt on request after request.
+- Keep the tool outputs masked by a cut when the same cut also creates emergency
+  blocks. They were left for a later request, which then rewrote the prompt again.
+- Let emergency blocks cover old `edit` and `write` calls. They could never be removed and
+  split the surrounding history into small blocks, so long coding loops stayed over the cap.
+- When the hard cap fires, move older emergency digests to COLD before cutting more of the
+  conversation. The newest digests stay in full, up to 2% of the model window, and so do
+  digests you or the model promoted. Every block can still be restored on its own.
+- List neighbouring COLD emergency blocks on one catalog line instead of one line each.
+
 ## 1.0.6
 
 - Send the shortened input of finished `compress` calls. Since 1.0.4 the plugin counted

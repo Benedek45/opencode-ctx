@@ -49,6 +49,14 @@ export declare function applyTierDemotions(state: CoreState, plan: TierDemotionP
 export declare function planDirectedTierSelection(state: CoreState, selection: DirectedTierSelection, config: ContextTierConfig, tokenizer: Tokenizer, modelContextLimit: number): DirectedTierPlanResult;
 /** Apply one validated promotion/demotion batch and return cache-cut attribution. */
 export declare function applyDirectedTierSelection(state: CoreState, plan: DirectedTierPlan): TierDemotionResult;
+/** Share of the model window that emergency digests may keep once the cap fires. */
+export declare const EMERGENCY_WARM_SHARE = 0.02;
+/**
+ * Older emergency digests to move COLD when the hard cap fires. Digests are
+ * mechanical, so nothing else ever retires them; in a long session they fill the
+ * space each cut frees. The newest ones stay, as do digests somebody promoted.
+ */
+export declare function planEmergencyDemotions(state: CoreState, tokenizer: Tokenizer, modelContextLimit: number): TierDemotionPlan;
 /**
  * Build a stable newest-first catalog, adding only whole entries that fit.
  * The cap uses the uncalibrated count: the catalog sits at the start of the

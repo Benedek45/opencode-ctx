@@ -10,7 +10,7 @@ import { CharTokenizer } from "../services/tokenizer.js";
 import { NoopLogger } from "../services/logger.js";
 import { InMemoryContentStore } from "../services/contentStore.js";
 import { buildEmergencyDigest, emergencyRequests, emergencyBlockStats, emergencyDigestReserve, EMERGENCY_INVENTORY_LIMIT, EMERGENCY_USER_LIMIT } from "../core/compress/emergency.js";
-import { runHardCap } from "../core/strategies/hardCap.js";
+import { runHardCap, HARD_CAP_RELEASE_RATIO } from "../core/strategies/hardCap.js";
 import { runPipeline } from "../core/pipeline.js";
 import { applyDecisions } from "../core/applyDecisions.js";
 import { applyCompressionBatch, planCompressionBatch } from "../core/compress/transaction.js";
@@ -129,6 +129,43 @@ describe("emergency span selection and digest", () => {
     const result = runHardCap(messages, 10, { ...cfg(), hardCap: 100 }, state, temp, tok);
     expect(result.underCap).toBe(false);
     expect(state.hardCapDroppedIds.size).toBe(0);
+  });
+  it("frees space below the cap once it fires, so the next results do not cut again", () => {
+    const state = createInitialState("emergency"); state.currentTurn = 20;
+    const config = { ...cfg(), hardCap: 20_000 };
+    const history = Array.from({ length: 21 }, (_, i) => msg(`a${i}`, "work ".repeat(800)));
+    const messages = [...history, ...recent()];
+    const first = runHardCap(messages, 20, config, state, temp, tok);
+    expect(first.fired).toBe(true);
+    expect(first.remainingTokens).toBeLessThanOrEqual(config.hardCap * HARD_CAP_RELEASE_RATIO);
+    const dropped = state.hardCapDroppedIds.size;
+    const next = applyDecisions([...messages, msg("a200", "x".repeat(8000))], state);
+    expect(runHardCap(next, 21, config, state, temp, tok).fired).toBe(false);
+    expect(state.hardCapDroppedIds.size).toBe(dropped);
+  });
+  it("covers old file edits instead of splitting the span at each one", () => {
+    const state = createInitialState("emergency"); state.currentTurn = 10;
+    const messages = [msg("a0"), tool("a1", "edit"), msg("a2"), tool("a3", "write"), msg("a4"), ...recent()];
+    const config = { ...cfg(), hardCap: 3000 };
+    expect(runHardCap(messages, 10, config, state, temp, tok).underCap).toBe(true);
+    expect([...state.hardCapDroppedIds]).toEqual(["a0", "a1", "a2", "a3", "a4"]);
+    const requests = emergencyRequests(messages, state, config, tok);
+    expect(requests).toHaveLength(1);
+    expect(requests[0].summary).toContain("edit ×1, write ×1");
+    expect(requests[0].summary).toContain("/src/a1.ts");
+  });
+  it("finishes a committed cut with masks only, and removes more spans only above the cap", () => {
+    const messages = [...Array.from({ length: 5 }, (_, i) => msg(`a${i}`)), tool("a50"), ...recent()];
+    const run = (hardCap: number, resume: boolean) => {
+      const state = createInitialState("emergency"); state.currentTurn = 10;
+      const result = runHardCap(messages, 10, { ...cfg(), hardCap }, state, temp, tok, 0, messages, resume ? "resume" : "start");
+      return { fired: result.fired, masked: state.maskDecisions.size, dropped: state.hardCapDroppedIds.size };
+    };
+    expect(run(17_000, false)).toEqual({ fired: false, masked: 0, dropped: 0 });
+    expect(run(17_000, true)).toEqual({ fired: true, masked: 1, dropped: 0 });
+    // Masking alone leaves it above the release level but under the cap.
+    expect(run(14_000, true)).toEqual({ fired: true, masked: 1, dropped: 0 });
+    expect(run(10_000, true).dropped).toBeGreaterThan(0);
   });
   it("uses the same emergency selection for the provider-limit pass", () => {
     const state = createInitialState("emergency"); state.currentTurn = 10;
@@ -397,6 +434,47 @@ describe("real adapter emergency delivery", () => {
       expect((await loadCompressionSource(store, block.durableSourceRef!, "emergency", "b1", ["u1", "a2"])).map(entry => entry.info.id)).toEqual(["u1", "a2"]);
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
+  it("rewrites the prompt rarely during a long tool loop at the cap", async () => {
+    const dir = await mkdtemp(join(temp, "hardcap-loop-"));
+    try {
+      const hooks = await CtxPlugin({}, { ctx: { storagePath: dir, hardCap: 72_000, recencyGuardTurns: 0,
+        monitor: { enabled: false } } }) as Record<string, any>;
+      const history = [msg("u1", "Do the task.", "user")];
+      let sent: string[] = [];
+      const rewrittenAt: number[] = [];
+      for (let step = 2; step < 82; step++) {
+        history.push(step % 2 ? tool(`a${step}`, "bash", step) : msg(`a${step}`, `step ${step} ` + "note ".repeat(400)));
+        const out = { messages: host(structuredClone(history)) };
+        await hooks["experimental.chat.messages.transform"]({}, out);
+        const now = out.messages.map(entry => JSON.stringify(entry));
+        if (sent.some((text, i) => now[i] !== text)) rewrittenAt.push(step);
+        sent = now;
+      }
+      // Stopping at the cap itself rewrote the prompt on 37 of these 80 requests.
+      expect(rewrittenAt.length).toBeGreaterThan(0);
+      expect(rewrittenAt.length).toBeLessThanOrEqual(12);
+      expect(rewrittenAt.every((step, i) => i === 0 || step - rewrittenAt[i - 1] >= 5)).toBe(true);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+  it("keeps the preview's tool masks when the same cut commits emergency blocks", async () => {
+    const dir = await mkdtemp(join(temp, "hardcap-resume-"));
+    try {
+      const hooks = await CtxPlugin({}, { ctx: { storagePath: dir, hardCap: 72_000, recencyGuardTurns: 0,
+        monitor: { enabled: false } } }) as Record<string, any>;
+      // Old enough to mask, but inside the window whose messages are never removed.
+      const large = tool("a50", "bash");
+      (large.parts[0] as ToolPart).output = Array.from({ length: 1200 }, (_, i) => `result ${i}`).join("\n");
+      const messages = [msg("u1", "Do the task.", "user"),
+        ...Array.from({ length: 18 }, (_, i) => msg(`a${i + 2}`)), large, ...recent().slice(0, 3)];
+      const out = { messages: host(messages) };
+      await hooks["experimental.chat.messages.transform"]({}, out);
+      const text = JSON.stringify(out.messages);
+      expect(text).toContain("EMERGENCY CONTEXT BLOCK");
+      expect(text).not.toContain("EMERGENCY CONTEXT GAP");
+      expect(text).toContain('"callID":"a50"');
+      expect(text).not.toContain("result 5\\n");
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
   it("archive failure delivers a visible gap and the next repaired request commits a real block", async () => {
     const parent = await mkdtemp(join(temp, "hardcap-retry-"));
     const storagePath = join(parent, "blocked");
@@ -461,5 +539,60 @@ describe("real adapter emergency delivery", () => {
       expect(state.blockRegistry.get("b1")!.active).toBe(false);
       expect(state.blockRegistry.get("b2")!.origin).toBe("emergency");
     } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("retiring old emergency digests", () => {
+  function longSession(blockCount: number) {
+    const sources = Array.from({ length: blockCount }, (_, i) => msg(`s${i + 1}`, "source"));
+    const messages = [...sources, ...recent()];
+    const state = createInitialState("emergency");
+    state.currentTurn = 50;
+    for (let i = 1; i <= blockCount; i++) {
+      state.blockRegistry.set(`b${i}`, {
+        blockId: `b${i}`, origin: "emergency", topic: "Emergency context preservation", runId: "r1", mode: "range",
+        startRef: "", endRef: "", anchorMessageId: `s${i}`, active: true, consumed: false, deactivatedByUser: false,
+        includedBlockIds: [], consumedBlockIds: [], parentBlockIds: [], directMessageIds: [`s${i}`],
+        effectiveMessageIds: [`s${i}`], sourceMessageIds: [`s${i}`], directToolCallIds: [], effectiveToolCallIds: [],
+        sourceTokens: 9000, summaryTokens: 1000, netTokens: 8000, tokens: 1000,
+        summaryText: `digest-${i} `.padEnd(4000, "x"), durableSourceRef: `source-${i}`, durableSummaryRef: `summary-${i}`,
+        projectionTier: "warm", createdAt: i, updatedAt: i, createdAtTurn: i, updatedAtTurn: i,
+      });
+    }
+    const config = cfg();
+    config.modelContextLimit = 100_000;
+    config.contextTiers = { ...config.contextTiers, warmBudgetMode: "advisory", ageDemotionEnabled: false };
+    const run = (hardCap: number) => runPipeline(
+      { messages, state, config: { ...config, hardCap }, nowMs: 1000 }, { tokenizer: tok, workspaceDir: temp });
+    const tier = (id: string) => state.blockRegistry.get(id)!.projectionTier;
+    return { state, run, tier };
+  }
+  const visible = (messages: NeutralMessage[]) => JSON.stringify(messages.filter(message => !message.isIgnored));
+
+  it("moves old digests into one catalog line before cutting any conversation", () => {
+    const { state, run, tier } = longSession(10);
+    const result = run(8000);
+    expect(tier("b1")).toBe("cold");
+    expect(tier("b10")).toBe("warm");
+    expect(result.hardCapFired).toBe(true);
+    expect(state.hardCapDroppedIds.size).toBe(0);
+    const text = visible(result.messages);
+    expect(text).toMatch(/b1\.\.b\d+ \| Emergency context preservation \| turns 1-\d+ \| \d+ blocks, \d+ sources/);
+    expect(text).not.toContain("digest-1 ");
+    expect(text).toContain("digest-10 ");
+    // Nothing further moves while the context stays below the cap.
+    expect(visible(run(8000).messages)).toBe(text);
+  });
+  it("leaves digests alone below the cap and never retires a promoted or unarchived one", () => {
+    const calm = longSession(10);
+    calm.run(50_000);
+    expect(calm.tier("b1")).toBe("warm");
+    const { state, run, tier } = longSession(10);
+    state.blockRegistry.get("b2")!.updatedAtTurn = 40;
+    delete state.blockRegistry.get("b3")!.durableSummaryRef;
+    run(8000);
+    expect(tier("b1")).toBe("cold");
+    expect(tier("b2")).toBe("warm");
+    expect(tier("b3")).toBe("warm");
   });
 });
