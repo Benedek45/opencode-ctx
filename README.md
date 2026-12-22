@@ -108,7 +108,7 @@ opencode plugin add github:Benedek45/opencode-ctx
 To pin a release, add the tag:
 
 ```sh
-opencode plugin add github:Benedek45/opencode-ctx#v1.0.5
+opencode plugin add github:Benedek45/opencode-ctx#v1.0.6
 ```
 
 The compiled plugin is committed in `dist/`, so no build step runs during install.
@@ -548,6 +548,7 @@ reports a possible bug when they disagree repeatedly. It looks for:
 - already sent messages that change without a compression or pruning decision
 - a provider cache that is not reused, or pruning that keeps breaking it
 - size estimates far from the real request size, or text it does not count
+- removed text that is still being sent
 - repeated emergency cuts, and archives of active blocks that are missing
 - requests delayed by more than 5 seconds, and requests sent without context management
 - state or archives that could not be saved
