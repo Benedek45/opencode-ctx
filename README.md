@@ -108,7 +108,7 @@ opencode plugin add github:Benedek45/opencode-ctx
 To pin a release, add the tag:
 
 ```sh
-opencode plugin add github:Benedek45/opencode-ctx#v1.0.4
+opencode plugin add github:Benedek45/opencode-ctx#v1.0.5
 ```
 
 The compiled plugin is committed in `dist/`, so no build step runs during install.
@@ -642,8 +642,10 @@ notices of unknown wording always stay. The compression target is the lower nudg
 the earliest safety/policy ceiling for small windows.
 
 The first request for a user message appends status to that message and reuses the
-exact same bytes throughout its loop. Later requests in the loop add no text, so
-everything already sent stays identical and the provider cache keeps working. Growth
+exact same bytes throughout its loop. Later requests in the loop add no text, and
+earlier user messages keep the status they were sent with, so everything already sent
+stays identical and the provider cache keeps working. Old statuses are dropped once the
+prompt is rewritten anyway: after a compression, an expired cache or a model switch. Growth
 during a long loop is therefore reported with the next user message; the hard cap
 still protects every request. Three consecutive actionable urgent nudges trigger
 stronger wording and allow an extra masking pass on a user message. The Cost-ROI gate
