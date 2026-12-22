@@ -66,11 +66,11 @@ before relying on it.
 - **Model-driven compression.** The model gets `compress` (summarize one or more
   `mNNNN`/`bN` ranges) and `compress_message` (summarize individual messages)
   tools. Compression is never auto-fired: the plugin shows the model an estimated
-  context status every request, suggests the three largest compressible ranges,
-  and nudges it as the context grows.
+  context status with each user message, suggests the three largest compressible
+  ranges, and nudges it as the context grows.
 - **Mechanical pruning.** A cache-aware cascade of exact dedup, stale-error purge,
   near-duplicate (SimHash) dedup, and observation masking/offloading of large old
-  tool outputs, with a hard cap as the last backstop. Recent turns are protected.
+  tool outputs, with a hard cap as the last backstop. Recent requests are protected.
   Spans the hard cap removes become restorable emergency blocks, never silent gaps.
 - **Durable archives.** Every compression block writes immutable, digest-verified
   archives of its exact sources and its summary. `/ctx-decompress` restores the
@@ -84,6 +84,9 @@ before relying on it.
 - **Optional idle summary worker.** Explicitly opt in to a separate model that
   fulfills pending compression requests while a parent session is observed idle.
   Default OFF; see [Native idle summary worker](#native-idle-summary-worker).
+- **Self-monitoring.** The plugin adds a short note to the chat when its own behaviour
+  looks like a bug, and `/ctx-health` shows the full report. See
+  [Self-monitoring](#self-monitoring).
 - **Local dashboard.** `/ctx-ui` opens an authenticated loopback dashboard with the
   tier inventory, exact model-context view, per-message keep/drop/replace edits,
   and runtime settings.
@@ -91,7 +94,7 @@ before relying on it.
   between machines as a single JSON file.
 
 Slash commands: `/ctx-compress`, `/ctx-decompress [bN]`, `/ctx-recompress [bN]`,
-`/ctx-stats`, `/ctx-ui`, `/ctx-export`, `/ctx-import`.
+`/ctx-stats`, `/ctx-health`, `/ctx-ui`, `/ctx-export`, `/ctx-import`.
 
 ## Install (OpenCode 2)
 
@@ -105,13 +108,14 @@ opencode plugin add github:Benedek45/opencode-ctx
 To pin a release, add the tag:
 
 ```sh
-opencode plugin add github:Benedek45/opencode-ctx#v1.0.1
+opencode plugin add github:Benedek45/opencode-ctx#v1.0.4
 ```
 
 The compiled plugin is committed in `dist/`, so no build step runs during install.
-The only optional dependency is `@anthropic-ai/tokenizer`, used for more accurate
-Claude token estimates; without it the plugin falls back to calibrated character
-estimates.
+`@anthropic-ai/tokenizer` is an optional dependency for more accurate Claude token
+estimates; without it the plugin falls back to calibrated character estimates.
+`effect` is an optional peer dependency that OpenCode provides; without it only
+restored images are affected.
 
 Restart the OpenCode service after installing so the server loads the plugin:
 
@@ -134,7 +138,7 @@ Options go in the object form of the `plugins` entry, under a mandatory `ctx` ke
       "package": "github:Benedek45/opencode-ctx",
       "options": {
         "ctx": {
-          "recencyGuardTurns": 5,
+          "recencyGuardTurns": 20,
           "compressionRecencyRequests": 3,
           "contextTiers": {
             "warmBudgetMode": "advisory",
@@ -157,7 +161,7 @@ Options go in the object form of the `plugins` entry, under a mandatory `ctx` ke
 }
 ```
 
-- `recencyGuardTurns` protects tool outputs from the last N user turns from
+- `recencyGuardTurns` protects tool outputs from the last N provider requests from
   mechanical pruning.
 - `compressionRecencyRequests` stops the model from compressing messages that have
   fewer than N real assistant requests after them.
@@ -253,9 +257,10 @@ On every model request the plugin:
 - translates OpenCode messages into a neutral model and runs the core pipeline
 - applies active compression blocks, tier placement, and mechanical pruning
 - injects `<ctx-message-id>` ref tags so the model can address ranges for `compress`
-- appends a compact estimated context status (projected tokens, change since the
+- on the first request of a user message, appends a compact estimated context status (projected tokens, change since the
   previous request, compression target, tokens still to remove) and, when needed, a
-  nudge to the latest user message — never to the system prompt
+  nudge to that user message — never to the system prompt. The rest of the tool loop
+  repeats it byte-identically so the provider cache keeps working
 - escalates after 3 consecutive ignored strong nudges: wording names the repeat
   count and an extra tightened masking pass runs before the hard cap
 - persists state atomically as a JSON sidecar per session
@@ -433,14 +438,14 @@ A complete example with most options:
       "warmMaxTokens": "8%",
       "warmBudgetMode": "strict",
       "ageDemotionEnabled": true,
-      "warmMaxAgeTurns": 40,
+      "warmMaxAgeTurns": 400,
       "catalogMaxTokens": "1%",
       "retrievalMaxTokens": "8%",
-      "retrievalTtlTurns": 2
+      "retrievalTtlTurns": 20
     },
-    "recencyGuardTurns": 5,
+    "recencyGuardTurns": 20,
     "compressionRecencyRequests": 3,
-    "minRepruneInterval": 3,
+    "minRepruneInterval": 10,
     "clearAtLeast": 2000,
     "cachePrune": {
       "afterCompress": true,
@@ -482,19 +487,20 @@ A complete example with most options:
 | `contextTiers.warmMaxTokens` | number \| `"X%"` | `"8%"` | Bounded budget for warm block summaries carried in context |
 | `contextTiers.warmBudgetMode` | `"strict"` \| `"advisory"` | `"strict"` | Enforce `warmMaxTokens`, or expose it only as model guidance |
 | `contextTiers.ageDemotionEnabled` | boolean | true | Allow cache-aware automatic demotion after `warmMaxAgeTurns`; strict token-cap demotion still runs when false |
-| `contextTiers.warmMaxAgeTurns` | number | 40 | Demote warm blocks older than this many user turns |
+| `contextTiers.warmMaxAgeTurns` | number | 400 | Demote warm blocks older than this many provider requests |
 | `contextTiers.catalogMaxTokens` | number \| `"X%"` | `"1%"` | Bounded budget for the cold catalog replacing demoted summaries |
 | `contextTiers.retrievalMaxTokens` | number \| `"X%"` | `"8%"` | Per-call safety limit for whole-summary retrieval output, including advisory mode |
-| `contextTiers.retrievalTtlTurns` | number | 2 | Compatibility lifetime for temporary leases created by older versions |
-| `recencyGuardTurns` | number | 5 | Tool calls within this many user turns are never touched |
-| `compressionRecencyRequests` | integer | 3 | Model-driven compression only: protect messages with fewer than this many real assistant requests strictly after them; 0 disables. Synthetic messages do not count. Mechanical retention remains user-turn-based. |
-| `minRepruneInterval` | number | 3 | Minimum turns between masking passes |
+| `contextTiers.retrievalTtlTurns` | number | 20 | Temporary retrieval lease lifetime in provider requests |
+| `recencyGuardTurns` | number | 20 (32 for `"code"`) | Default retention in provider requests for tools without a matching class |
+| `toolClasses.<tool>.retentionTurns` | number | 8 or 20 (see below) | Override retention for this tool class, in provider requests |
+| `compressionRecencyRequests` | integer | 3 | Model-driven compression only: protect messages with fewer than this many real assistant requests strictly after them; 0 disables. Synthetic messages and in-flight stubs do not count. |
+| `minRepruneInterval` | number | 10 | Minimum provider requests between normal masking passes |
 | `clearAtLeast` | number | 2000 | Minimum tokens a masking pass must recover |
 | `cachePrune.afterCompress` | boolean | true | Run dedup/stale-error after model-driven compression rewrites the prefix |
 | `cachePrune.afterTtl` | boolean | true | Run dedup/stale-error after the session has been idle past `ttlSeconds` |
 | `cachePrune.ttlSeconds` | number | 360 | Idle TTL for dedup/stale-error pruning (6 minutes) |
 | `nearDupe.enabled` | boolean | true | Run SimHash near-duplicate dedup (stateless tools only) alongside exact-match dedup |
-| `hardCap` | number \| `"X%"` | `"92%"` | Mechanical cap; removed spans become restorable emergency blocks; reports when protected/recent content makes the target impossible |
+| `hardCap` | number \| `"X%"` | `"92%"` | Mechanical cap. Whole-message recovery protects the latest real user and at least the last four requests (`max(recencyGuardTurns, 4)`); removed spans become restorable emergency blocks. |
 | `summarization.appendOnly` | boolean | true | Keep earlier summaries byte-stable unless consolidation is requested |
 | `summarization.preserveUserMessages` | boolean | false | Preserve selected user messages verbatim in summaries |
 | `summarization.preserveProtectTags` | boolean | true | Preserve `<protect>...</protect>` text verbatim |
@@ -507,6 +513,8 @@ A complete example with most options:
 | `controlServer.host` | string | `"127.0.0.1"` | Loopback bind; non-loopback values are rejected |
 | `controlServer.port` | number | 0 | Ephemeral dashboard port by default; set a fixed port explicitly if needed |
 | `controlServer.openBrowser` | boolean | true | Open the authenticated URL locally when `/ctx-ui` runs |
+| `monitor.enabled` | boolean | true | Watch the plugin for signs of its own bugs; `false` also turns off `/ctx-health` |
+| `monitor.notify` | boolean | true | Add a note to the chat when a possible problem is noticed; `false` keeps findings in `/ctx-health` and `ctx.log` |
 | `sessionCache.maxBytes` | positive safe integer | 268435456 | Root-shared resident data target (256 MiB of conservative accounting, not a process RSS limit) |
 | `sessionCache.maxSessions` | positive safe integer | 64 | Maximum idle resident sessions before coordinated eviction |
 | `sessionCache.idleTtlMs` | positive safe integer | 900000 | Idle residence target (15 minutes); busy/queued work remains pinned |
@@ -520,6 +528,35 @@ A complete example with most options:
 | `providers.<providerID>` | object | — | Per-provider override layer (same keys as above, plus `modelContextLimit`) |
 | `models.<modelID>` | object | — | Per-model override layer, applied after the provider layer |
 
+
+Age settings keep their original keys and now count provider requests, including
+requests within one tool loop. Update explicit overrides if they were tuned in
+user messages. One completed assistant response counts once, regardless of how
+many tool results it carries. The newest results are protected until the provider
+has seen them in a request, even with zero configured retention. Read, webfetch,
+websearch, and the shell/build/edit tool classes retain outputs for 20 requests;
+glob, list, and grep retain them for 8. Stale error inputs are eligible after 10.
+The first request with real history rebases older sidecars to the observed
+request sequence; unverifiable ages become fresh. Compression archives and
+existing decisions stay intact.
+
+### Self-monitoring
+
+The plugin compares what it sent and estimated with what the provider reported, and
+reports a possible bug when they disagree repeatedly. It looks for:
+
+- already sent messages that change without a compression or pruning decision
+- a provider cache that is not reused, or pruning that keeps breaking it
+- size estimates far from the real request size, or text it does not count
+- repeated emergency cuts, and archives of active blocks that are missing
+- requests delayed by more than 5 seconds, and requests sent without context management
+- state or archives that could not be saved
+
+Findings go to `ctx.log` and `/ctx-health`. In OpenCode V2 the chat also gets a note
+once it is idle; a subagent's findings go to its parent chat. The same problem is
+announced at most once per chat in 6 hours and once per hour over all chats. Findings
+are hints, not proof, and are kept in memory until OpenCode restarts. Nothing is sent
+anywhere. The cache and slow-request checks need the V2 binding.
 
 ### Runtime memory and dashboard behavior
 
@@ -590,15 +627,28 @@ Token counts shown to the model are estimates, not provider billing guarantees.
 In `auto` mode Claude uses `@anthropic-ai/tokenizer` when installed; every model
 then calibrates independently against total provider-reported usage (uncached
 input plus cache read/write). Calibration is
-matched to the exact prior outbound request through assistant `parentID`, consumed
-once, and kept per model. When the provider/model changes, the request-delta
+matched to the first assistant response after the prior outbound request (or to its
+known assistant ID if the host supplied an in-flight stub), consumed once, and
+kept per model. When the provider/model changes, the request-delta
 baseline resets and the estimate starts from the correction this session measured
 for that model earlier, or else from the one another session measured for it
 (`<storagePath>/ctx-calibration.json`), so the first request after a switch is not
 an uncorrected count. The session's own first provider report then replaces a
-borrowed correction. The compression target is the lower nudge threshold, clamped to 75% of
-the earliest safety/policy ceiling for small windows. The changing status is
-tail-only but necessarily changes the current request tail's prompt-cache bytes.
+borrowed correction. Tool definitions and
+OpenCode's own notices (tool catalog, skills, instruction and date changes) are
+counted as fixed overhead next to the system prompt. Inside compressed ranges, a notice
+is dropped once a later notice in a compressed range replaces it; instruction diffs and
+notices of unknown wording always stay. The compression target is the lower nudge threshold, clamped to 75% of
+the earliest safety/policy ceiling for small windows.
+
+The first request for a user message appends status to that message and reuses the
+exact same bytes throughout its loop. Later requests in the loop add no text, so
+everything already sent stays identical and the provider cache keeps working. Growth
+during a long loop is therefore reported with the next user message; the hard cap
+still protects every request. Three consecutive actionable urgent nudges trigger
+stronger wording and allow an extra masking pass on a user message. The Cost-ROI gate
+still weighs the cost of rewriting older cached content; its initial reuse estimate
+is 20 requests and adapts to observed gaps between rewrites.
 
 ### Hot / warm / cold tiers and the durable archive
 
@@ -609,7 +659,7 @@ Compressed context is projected in three tiers (`config.contextTiers`):
 - **WARM** — active compression blocks whose *full summaries* are carried in
   context. `warmMaxTokens` (default `"8%"`) is enforced only in `"strict"` mode;
   in `"advisory"` mode it is a model/dashboard target. Oldest-first demotion also
-  retires blocks past `warmMaxAgeTurns` (default 40 user turns) when
+  retires blocks past `warmMaxAgeTurns` (default 400 provider requests) when
   `ageDemotionEnabled` is true. Disabling age demotion leaves model choices stable,
   but the strict WARM token cap still applies.
 - **COLD** — demoted blocks replaced by a stable newest-first catalog bounded by
@@ -672,6 +722,15 @@ records (compression sources and summaries, handoff seeds) live under
 - `compress` accepts one or more non-overlapping ranges addressed by `mNNNN` or
   `bN` refs. The complete batch is validated before any state change.
 - `compress_message` accepts individual message summaries in one transaction.
+- To keep a message while replacing selected images, call `compress_message`
+  with `{"content":[{"messageId":"m0001","images":[{"index":1,"description":"What the image shows"}]}]}`.
+  Count images from 1 in message order, including tool-result images where the
+  host exposes them. Select all images to describe in a given message in one item.
+  Existing recency and savings checks apply. The image descriptions stay inline;
+  `/ctx-decompress bN` restores the original parts and `/ctx-recompress bN`
+  reapplies the descriptions. For planning, each image counts as 768 tokens
+  before calibration. The estimate is independent of its encoded byte length;
+  actual provider charges depend on the model and image.
 - Blocks retain direct/effective source IDs and parent/child graph edges. A nested
   block deactivates consumed children without deleting them.
 - When a target contains an existing block, that block's summary is kept verbatim
@@ -683,6 +742,14 @@ records (compression sources and summaries, handoff seeds) live under
   the model sees a mechanical digest (the users' text, tools and files touched)
   that says no model summary exists. If the archive cannot be written, a visible
   gap notice is shown and the next request retries.
+- A successful `compress` call is sent to the model with its summary text replaced
+  by a pointer to the block, so each summary appears once. Rejected calls lose
+  their text once a later call succeeds. Finished compress calls can themselves be
+  compressed like any other message.
+- Reasoning from an earlier turn whose tool calls were all successful compress
+  calls is not sent: it only chose what to summarize, and the blocks hold the
+  result. The turn still in progress keeps its reasoning, and OpenCode's own
+  history keeps all of it.
 - `/ctx-decompress [bN]` restores exact archived host messages even after native
   compaction. `/ctx-recompress [bN]` re-applies an existing summary without a
   second model call.
@@ -731,6 +798,9 @@ assistant reply), complete WARM/COLD active-root summaries, their available
 effective recovery sources, and referenced offloads/attachments. Shared records
 and resource blobs are deduplicated. Foreign execution metadata is omitted, and
 tools are represented as historical records rather than executable tool calls.
+Inline images are deduplicated binary blobs (base64 is the JSON transport
+encoding). Import sends them as images with an adjacent historical label, including
+images restored from compressed roots. Use a vision-capable destination model.
 Referenced offloads must be backed by session metadata; arbitrary paths in prose
 do not authorize copying other local output files. Missing required resources or
 unsupported visible part types produce an explicit error.
@@ -751,7 +821,10 @@ WARM budget, if configured, before publishing state. It does not silently prune
 the handoff to make it fit. Choose a sufficient-context model or compress the
 source before exporting if that check fails.
 
-Version 1 bounds the file, decoded blobs, and expanded historical rendering to
+Bundles with an active image-description block use version 2 to preserve the
+inline descriptions and reversible originals. The importer also reads version 1;
+ordinary image attachments do not require a format bump. Both versions bound
+the file, decoded blobs, and expanded historical rendering to
 64 MiB each; source SDK history reads also reject observed histories over 64 MiB
 or 10,000 messages. Limits include 10,000 portable records, 1,000 roots,
 100,000 reference edges, and depth 64. Resource bindings have additional count,
@@ -868,10 +941,9 @@ payloads increase disk/memory use. Old marker-only archives cannot recover missi
 payloads and now error instead of silently omitting them. Media URLs restore their
 references, not remote bytes. Source archives have no new per-item size cap.
 
-Portable/remote handoff v1 rejects arbitrary V2 media/opaque parts and native prompt
+Portable handoff v1 rejects arbitrary V2 media/opaque parts and native prompt
 file descriptors rather than exporting incomplete text-only history. Supported V1
-attachments remain supported. Existing 64 MiB portable/history and 32 MiB remote
-transfer limits are unchanged; oversized captures must be narrowed, not truncated.
+attachments remain supported. The 64 MiB portable/history limit is unchanged; oversized captures must be narrowed, not truncated.
 
 Offload directories are created/tightened to 0700 and files atomically published
 as 0600. Workspace/system-temp ancestors are untouched; existing logs are tightened
@@ -902,6 +974,15 @@ not grow. `/ctx-decompress bN` restores them.
 Known gap: nudges are attached when a new user turn starts. A single turn whose
 tool loop grows the context from below the lowest nudge threshold past the hard
 cap reaches the cap without a nudge first; the removed spans are still archived.
+
+### v1.0.4 upgrade notes
+
+- Age settings such as `recencyGuardTurns`, `retentionTurns`, `minRepruneInterval`
+  and `warmMaxAgeTurns` now count provider requests instead of user messages. If you
+  set them yourself, raise them: values chosen for user messages prune much sooner now.
+- Each chat relearns its token estimate once, and its first request after the update
+  rewrites the prompt, so the provider cache is missed once.
+- The automatic remote context bridge was removed. `/ctx-export` and `/ctx-import` stay.
 
 ## Releasing
 
