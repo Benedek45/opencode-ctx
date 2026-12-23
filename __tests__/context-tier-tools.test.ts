@@ -196,6 +196,22 @@ describe("compression transaction dual archives", () => {
     expect(state.blockRegistry.size).toBe(0);
   });
 
+  it("archives only new messages when a block covers an older block, and still restores both", async () => {
+    const h = harness({ entries: ["m1", "m2", "m3"].map(id => entry(id, "s", `${id} ${id.repeat(600)}`)) });
+    const originals = structuredClone(h.getProjected());
+    const compress = buildCompressTool(h.deps);
+    for (const [startId, endId] of [["m1", "m2"], ["b1", "m3"]]) {
+      const result = await compress.execute({ topic: "Nested", content: [{ startId, endId, summary: `Summary up to ${endId}` }] }, context());
+      expect((result as { output: string }).output).toContain("Compressed 1 target");
+    }
+    const [childRef, parentRef] = ["b1", "b2"].map(id => h.getState().blockRegistry.get(id)!.durableSourceRef!);
+    const parent = JSON.parse((await h.store.get(parentRef))!.data);
+    expect(parent.entries.map((item: HostMessageEntry) => item.info.id)).toEqual(["m3"]);
+    expect(parent.held).toEqual({ [childRef]: ["m1", "m2"] });
+    expect(await loadCompressionSource(h.store, childRef, "s", "b1", ["m1", "m2"])).toEqual(originals.slice(0, 2));
+    expect(await loadCompressionSource(h.store, parentRef, "s", "b2", ["m1", "m2", "m3"])).toEqual(originals);
+  });
+
   it("exposes model-directed tier fields on both compression tools", () => {
     const h = harness();
     for (const tool of [buildCompressTool(h.deps), buildCompressMessageTool(h.deps)]) {

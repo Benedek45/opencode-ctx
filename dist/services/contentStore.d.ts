@@ -65,6 +65,11 @@ export interface ContentStore {
         id: string;
         created: boolean;
     }>>;
+    /**
+     * Optional: make stored records that fell out of the search index findable again.
+     * Unknown, pending, or damaged records are skipped. Returns how many were repaired.
+     */
+    ensureIndexed?(ids: readonly string[]): Promise<number>;
     get(id: string): Promise<ContentRecord | undefined>;
     delete(id: string): Promise<boolean>;
     list(filter?: Partial<ContentMetadata>): Promise<ContentRecord[]>;

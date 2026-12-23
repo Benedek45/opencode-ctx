@@ -87,6 +87,11 @@ export interface ContentStore {
    * batch. Returns, per request in order, the content ID and whether it was new.
    */
   writeMany?(requests: ReadonlyArray<ContentWriteRequest>): Promise<Array<{ id: string; created: boolean }>>;
+  /**
+   * Optional: make stored records that fell out of the search index findable again.
+   * Unknown, pending, or damaged records are skipped. Returns how many were repaired.
+   */
+  ensureIndexed?(ids: readonly string[]): Promise<number>;
   get(id: string): Promise<ContentRecord | undefined>;
   delete(id: string): Promise<boolean>;
   list(filter?: Partial<ContentMetadata>): Promise<ContentRecord[]>;

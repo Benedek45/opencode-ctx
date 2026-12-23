@@ -4,15 +4,34 @@ import { createHash } from "node:crypto";
 import { utf8ByteLength } from "../../services/contentStore.js";
 export const COMPRESSION_SOURCE_KIND = "compression-source-v1";
 export const COMPRESSION_SUMMARY_KIND = "compression-summary-v1";
-export async function archiveCompressionSource(store, sessionId, blockId, topic, messageIds, entries) {
+/**
+ * `holders` maps message IDs to the archive that already stores exactly that
+ * entry. Callers must read the archive back before publishing its reference:
+ * the digest covers the full entries, so a wrong holder cannot go unnoticed.
+ */
+export async function archiveCompressionSource(store, sessionId, blockId, topic, messageIds, entries, holders) {
     validateSourceEntries(sessionId, messageIds, entries);
-    const relevant = { version: 1, kind: "compression-source", sessionId, blockId, messageIds, entries };
-    const envelope = { ...relevant, digest: digest(relevant) };
+    const envelope = sourceEnvelope(sessionId, blockId, messageIds, entries, sourceDigest(sessionId, blockId, messageIds, entries), holders);
     const written = await store.writeWithStatus({
         data: JSON.stringify(envelope),
         metadata: { sessionId, blockId, kind: COMPRESSION_SOURCE_KIND, source: "opencode-compress", label: topic },
     });
     return { ...written, envelope };
+}
+export function sourceEnvelope(sessionId, blockId, messageIds, entries, digest, holders) {
+    const held = {};
+    for (const id of messageIds) {
+        const holder = holders?.get(id);
+        if (holder)
+            (held[holder] ??= []).push(id);
+    }
+    const base = { kind: "compression-source", sessionId, blockId, messageIds };
+    if (Object.keys(held).length === 0)
+        return { version: 1, ...base, entries, digest };
+    return { version: 2, ...base, entries: entries.filter(entry => !holders.has(entry.info.id)), held, digest };
+}
+export function sourceDigest(sessionId, blockId, messageIds, entries) {
+    return digest({ version: 1, kind: "compression-source", sessionId, blockId, messageIds, entries });
 }
 export async function archiveCompressionSummary(store, sessionId, blockId, topic, summaryText) {
     const relevant = { version: 1, kind: "compression-summary", sessionId, blockId, summaryText };
@@ -24,7 +43,70 @@ export async function archiveCompressionSummary(store, sessionId, blockId, topic
     return { ...written, envelope };
 }
 export async function loadCompressionSource(store, contentId, sessionId, blockId, expectedMessageIds) {
+    return (await loadCompressionSourceWithHolders(store, contentId, sessionId, blockId, expectedMessageIds)).entries;
+}
+/** Also reports which archive physically stores each message. */
+export async function loadCompressionSourceWithHolders(store, contentId, sessionId, blockId, expectedMessageIds) {
     const record = await requiredRecord(store, contentId, "source");
+    const parsed = parseSource(record);
+    // Legacy archives were bare entry arrays and had no versioned metadata.
+    if (Array.isArray(parsed)) {
+        validateRecordScope(record, sessionId, blockId, ["compression-source", COMPRESSION_SOURCE_KIND]);
+        validateSourceEntries(sessionId, expectedMessageIds, parsed);
+        return { entries: parsed, holders: new Map(expectedMessageIds.map(id => [id, contentId])) };
+    }
+    validateRecordScope(record, sessionId, blockId, [COMPRESSION_SOURCE_KIND]);
+    if (parsed.sessionId !== sessionId)
+        throw new Error("compression source archive has wrong session");
+    if (parsed.blockId !== blockId)
+        throw new Error("compression source archive has wrong block");
+    let entries = parsed.entries;
+    let holders = new Map(parsed.messageIds.map(id => [id, contentId]));
+    if (parsed.version === 2) {
+        const found = await collectHeldEntries(store, contentId, parsed, sessionId, new Set(parsed.messageIds), new Set());
+        const missing = parsed.messageIds.filter(id => !found.has(id));
+        if (missing.length > 0)
+            throw new Error(`compression source archive is incomplete; missing: ${missing.join(", ")}`);
+        entries = parsed.messageIds.map(id => found.get(id).entry);
+        holders = new Map([...found].map(([id, value]) => [id, value.holder]));
+    }
+    if (sourceDigest(sessionId, blockId, parsed.messageIds, entries) !== parsed.digest) {
+        throw new Error("compression source archive digest mismatch");
+    }
+    if (!sameStrings(parsed.messageIds, expectedMessageIds))
+        throw new Error("compression source archive message list mismatch");
+    validateSourceEntries(sessionId, expectedMessageIds, entries);
+    return { entries, holders };
+}
+/** A holder may itself have been deduplicated later, so references can chain. */
+async function collectHeldEntries(store, contentId, source, sessionId, wanted, path) {
+    if (path.has(contentId))
+        throw new Error("compression source archive references itself");
+    const found = new Map();
+    for (const entry of Array.isArray(source) ? source : source.entries) {
+        if (wanted.has(entry?.info?.id))
+            found.set(entry.info.id, { entry, holder: contentId });
+    }
+    if (Array.isArray(source) || source.version !== 2)
+        return found;
+    const nextPath = new Set([...path, contentId]);
+    for (const [holderId, ids] of Object.entries(source.held)) {
+        const needed = new Set(ids.filter(id => wanted.has(id) && !found.has(id)));
+        if (needed.size === 0)
+            continue;
+        const record = await requiredRecord(store, holderId, "source holder");
+        if (record.metadata.sessionId !== sessionId)
+            throw new Error("compression archive holder has wrong session metadata");
+        if (record.metadata.kind !== COMPRESSION_SOURCE_KIND && record.metadata.kind !== "compression-source") {
+            throw new Error("compression archive holder has wrong kind metadata");
+        }
+        for (const [id, value] of await collectHeldEntries(store, holderId, parseSource(record), sessionId, needed, nextPath)) {
+            found.set(id, value);
+        }
+    }
+    return found;
+}
+export function parseSource(record) {
     let parsed;
     try {
         parsed = JSON.parse(record.data);
@@ -32,30 +114,17 @@ export async function loadCompressionSource(store, contentId, sessionId, blockId
     catch {
         throw new Error("compression source archive is malformed");
     }
-    // Legacy archives were bare entry arrays and had no versioned metadata.
-    if (Array.isArray(parsed)) {
-        validateRecordScope(record, sessionId, blockId, ["compression-source", COMPRESSION_SOURCE_KIND]);
-        validateSourceEntries(sessionId, expectedMessageIds, parsed);
+    if (Array.isArray(parsed))
         return parsed;
-    }
     const envelope = parsed;
-    if (envelope.version !== 1 || envelope.kind !== "compression-source" || !Array.isArray(envelope.messageIds)
-        || !Array.isArray(envelope.entries) || typeof envelope.digest !== "string") {
+    const version = envelope?.version;
+    if (!envelope || (version !== 1 && version !== 2) || envelope.kind !== "compression-source"
+        || !Array.isArray(envelope.messageIds) || !Array.isArray(envelope.entries) || typeof envelope.digest !== "string"
+        || (version === 2 && (!envelope.held || typeof envelope.held !== "object"
+            || !Object.values(envelope.held).every(ids => Array.isArray(ids))))) {
         throw new Error("compression source archive is malformed");
     }
-    validateRecordScope(record, sessionId, blockId, [COMPRESSION_SOURCE_KIND]);
-    if (envelope.sessionId !== sessionId)
-        throw new Error("compression source archive has wrong session");
-    if (envelope.blockId !== blockId)
-        throw new Error("compression source archive has wrong block");
-    const relevant = { version: 1, kind: "compression-source", sessionId: envelope.sessionId, blockId: envelope.blockId,
-        messageIds: envelope.messageIds, entries: envelope.entries };
-    if (digest(relevant) !== envelope.digest)
-        throw new Error("compression source archive digest mismatch");
-    if (!sameStrings(envelope.messageIds, expectedMessageIds))
-        throw new Error("compression source archive message list mismatch");
-    validateSourceEntries(sessionId, expectedMessageIds, envelope.entries);
-    return envelope.entries;
+    return envelope;
 }
 export async function loadCompressionSummary(store, contentId, sessionId, blockId) {
     const record = await requiredRecord(store, contentId, "summary");
@@ -81,7 +150,13 @@ export async function loadCompressionSummary(store, contentId, sessionId, blockI
         throw new Error("compression summary archive digest mismatch");
     return envelope.summaryText;
 }
-export async function searchCompressionSummaries(store, sessionId, query, limits) {
+export async function searchCompressionSummaries(store, sessionId, query, limits, blocks = []) {
+    // Search only sees indexed records, so first restore entries this session's
+    // blocks reference. If publishing the repair fails, search what is available.
+    const refs = [...blocks].flatMap(block => [block.durableSourceRef, block.durableSummaryRef])
+        .filter((ref) => typeof ref === "string");
+    if (refs.length > 0)
+        await store.ensureIndexed?.(refs).catch(() => undefined);
     const results = await store.search({
         text: query,
         filters: { sessionId, kind: COMPRESSION_SUMMARY_KIND },
@@ -237,17 +312,40 @@ export async function retrieveCompressionSummaries(store, sessionId, blocks, lim
     }
     return output;
 }
+/** SHA-256 of canonical JSON (sorted keys), hashed in pieces: sources can be 100 MB. */
 function digest(value) {
-    return createHash("sha256").update(canonicalJson(value), "utf8").digest("hex");
-}
-function canonicalJson(value) {
-    if (value === null || typeof value !== "object")
-        return JSON.stringify(value) ?? "null";
-    if (Array.isArray(value))
-        return `[${value.map(canonicalJson).join(",")}]`;
-    const object = value;
-    return `{${Object.keys(object).filter(key => object[key] !== undefined).sort()
-        .map(key => `${JSON.stringify(key)}:${canonicalJson(object[key])}`).join(",")}}`;
+    const hash = createHash("sha256");
+    let pending = "";
+    // JSON.stringify escapes lone surrogates, so no piece can end inside a pair.
+    const emit = (piece) => {
+        pending += piece;
+        if (pending.length >= 65_536) {
+            hash.update(pending, "utf8");
+            pending = "";
+        }
+    };
+    const visit = (item) => {
+        if (item === null || typeof item !== "object")
+            return emit(JSON.stringify(item) ?? "null");
+        if (Array.isArray(item)) {
+            emit("[");
+            for (let index = 0; index < item.length; index++) {
+                if (index > 0)
+                    emit(",");
+                visit(item[index]);
+            }
+            return emit("]");
+        }
+        const object = item;
+        emit("{");
+        Object.keys(object).filter(key => object[key] !== undefined).sort().forEach((key, index) => {
+            emit(`${index > 0 ? "," : ""}${JSON.stringify(key)}:`);
+            visit(object[key]);
+        });
+        emit("}");
+    };
+    visit(value);
+    return hash.update(pending, "utf8").digest("hex");
 }
 async function requiredRecord(store, id, kind) {
     const record = await store.get(id);

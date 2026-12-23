@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.8
+
+- Archive search finds summaries that had dropped out of the search index. Their files were
+  intact, and the search now restores the missing entries before it runs.
+- Fix a race that could drop another process's new archive from the search index.
+- Store each archived message once. A block that covered older blocks used to archive all
+  of their messages again; now it stores only new ones and points to the archives that have
+  the rest. On one real store this took the archives from 9.7 GB to 1.5 GB.
+- Existing archives are converted once, in the background, after the first start. Block
+  IDs and restored content stay the same. Older plugin versions cannot read converted
+  archives, so going back to 1.0.7 or earlier makes those blocks impossible to restore.
+
 ## 1.0.7
 
 - When the hard cap fires, cut the context to 85% of the cap instead of just below it.

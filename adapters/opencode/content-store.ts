@@ -311,8 +311,11 @@ export class FilesystemContentStore implements ContentStore {
     if (this.shared.indexLoadPromise) return this.shared.indexLoadPromise;
     this.shared.indexLoadPromise = (async () => {
       try {
-        const { index: parsed, stamp } = await this.readDiskIndex();
-        this.shared.indexStamp = stamp;
+        const { index: parsed, stamp, skippedPending } = await this.readDiskIndex();
+        // Another process may be between publishing the index and clearing its
+        // markers. This view lacks those records, so it must not count as synced:
+        // the next save has to merge with the disk index instead of replacing it.
+        this.shared.indexStamp = skippedPending ? null : stamp;
         this.shared.indexCache = parsed;
         return parsed;
       } catch {
@@ -391,7 +394,7 @@ export class FilesystemContentStore implements ContentStore {
     catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return null; throw err; }
   }
 
-  private async readDiskIndex(includePending = false): Promise<{ index: ContentIndex; stamp: string }> {
+  private async readDiskIndex(includePending = false): Promise<{ index: ContentIndex; stamp: string; skippedPending: boolean }> {
     // Read and stamp the same inode even if another publisher renames the path.
     const file = await open(this.indexFile, "r");
     try {
@@ -401,17 +404,23 @@ export class FilesystemContentStore implements ContentStore {
         throw new Error("content-store: malformed index");
       }
       const stamp = snapshotStamp(await file.stat());
+      let skippedPending = false;
       for (const id of includePending ? [] : Object.keys(index.records)) {
-        if (await this.isPending(id)) delete index.records[id];
+        if (!await this.isPending(id)) continue;
+        delete index.records[id];
+        skippedPending = true;
       }
-      return { index, stamp };
+      return { index, stamp, skippedPending };
     } finally { await file.close(); }
   }
 
-  private async acquireIndexLock(): Promise<() => Promise<void>> {
-    const path = `${this.indexFile}.lock`;
+  private acquireIndexLock(): Promise<() => Promise<void>> {
     // Large legacy indexes can need many pending-marker stats during a merge.
-    const deadline = Date.now() + 60_000;
+    return this.acquireLock(`${this.indexFile}.lock`, 60_000);
+  }
+
+  private async acquireLock(path: string, waitMs: number): Promise<() => Promise<void>> {
+    const deadline = Date.now() + waitMs;
     let attempt = 0;
     while (true) {
       let file;
@@ -743,6 +752,23 @@ export class FilesystemContentStore implements ContentStore {
     return missing;
   }
 
+  async ensureIndexed(ids: readonly string[]): Promise<number> {
+    const operation = this.shared.contentWriteChain.then(async () => {
+      const index = await this.loadIndex();
+      let repaired = 0;
+      for (const id of new Set(ids)) {
+        if (index.records[id]) continue;
+        try { if (await this.getExclusive(id, false)) repaired++; }
+        catch { /* Damaged or unreadable blobs stay unindexed. */ }
+      }
+      // A failed publication keeps the validated entries dirty for the next save.
+      if (repaired > 0) await this.saveIndex(index);
+      return repaired;
+    });
+    this.shared.contentWriteChain = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
   private async getExclusive(id: string, publish = true): Promise<ContentRecord | undefined> {
     validateBlobId(id);
     const index = await this.loadIndex();
@@ -886,19 +912,66 @@ export class FilesystemContentStore implements ContentStore {
     }
   }
 
-  // ── Delete-unreferenced ──────────────────────────────────────────────────
+  // ── In-place compaction ──────────────────────────────────────────────────
+
+  /** Restore index entries for every intact blob that lost its own. */
+  async adoptUnindexed(): Promise<number> {
+    const index = await this.loadIndex();
+    const ids = (await readdir(this.blobsDir)).filter(name => name.endsWith(".json")).map(name => name.slice(0, -5));
+    return this.ensureIndexed(ids.filter(id => !index.records[id]));
+  }
+
+  /** Index metadata only: loads no blobs. */
+  async indexed(filter: Partial<ContentMetadata>): Promise<Array<{ id: string; sessionId: string; createdAt: number }>> {
+    const index = await this.loadIndex();
+    return Object.values(index.records).filter(entry => matchesFilter(entry, filter))
+      .map(({ id, sessionId, createdAt }) => ({ id, sessionId, createdAt }));
+  }
 
   /**
-   * Remove all records whose id is NOT in the active set.
-   * Returns the number of records removed.
+   * Swap a blob for a smaller encoding of the same logical content, keeping its
+   * ID. Only for encodings whose readers verify a digest of that content. Synced
+   * before the rename: a power loss must leave the old or the new file, complete.
+   * Returns false when the stored data is no longer `expected`.
    */
-  async deleteUnreferenced(activeIds: Set<string>): Promise<number> {
-    const index = await this.loadIndex();
-    const toRemove = Object.keys(index.records).filter(id => !activeIds.has(id));
-    for (const id of toRemove) {
-      await this.delete(id);
-    }
-    return toRemove.length;
+  async reencode(id: string, expected: string, data: string): Promise<boolean> {
+    const operation = this.shared.contentWriteChain.then(async () => {
+      const index = await this.loadIndex();
+      const current = await this.readBlob(id);
+      if (!current || current.data !== expected) return false;
+      const record: ContentRecord = { ...current, data, byteSize: Buffer.byteLength(data, "utf8") };
+      const target = blobPath(this.blobsDir, id);
+      const tmp = `${target}.${randomUUID()}.tmp`;
+      try {
+        const file = await open(tmp, "wx", 0o600);
+        try { await file.writeFile(JSON.stringify(recordToFilePayload(record)), "utf8"); await file.sync(); }
+        finally { await file.close(); }
+        await rename(tmp, target);
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => undefined);
+        throw err;
+      }
+      // Sizes are advisory, so callers publish them once per batch.
+      index.records[id] = entryFromRecord(record);
+      this.shared.pendingUpserts.set(id, index.records[id]);
+      return true;
+    });
+    this.shared.contentWriteChain = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
+  async publishIndex(): Promise<void> {
+    const operation = this.shared.contentWriteChain.then(async () => {
+      if (this.shared.pendingUpserts.size > 0) await this.saveIndex(await this.loadIndex());
+    });
+    this.shared.contentWriteChain = operation.catch(() => undefined);
+    await operation;
+  }
+
+  /** Advisory lock for one maintenance job on this storage root, across processes. */
+  async lockMaintenance(name: string, waitMs: number): Promise<() => Promise<void>> {
+    await this.ensureDir();
+    return this.acquireLock(join(this.storageDir, `${name}.lock`), waitMs);
   }
 
   /**

@@ -19,7 +19,7 @@ import { applyDecisions } from "../../core/applyDecisions.js";
 import { recordProjectionEdit } from "../../core/projectionEdits.js";
 import { emergencyBlockStats } from "../../core/compress/emergency.js";
 import { applyDirectedTierSelection, planDirectedTierSelection, } from "../../core/contextTiers.js";
-import { archiveCompressionSource, archiveCompressionSummary, buildRetrievalToolOutput, loadCompressionSource, loadCompressionSummary, redactInactiveArchiveRetrievals, retrieveCompressionSummaries, searchCompressionSummaries, } from "./compression-archive.js";
+import { archiveCompressionSource, archiveCompressionSummary, buildRetrievalToolOutput, loadCompressionSource, loadCompressionSourceWithHolders, loadCompressionSummary, redactInactiveArchiveRetrievals, retrieveCompressionSummaries, searchCompressionSummaries, } from "./compression-archive.js";
 // ── Compress tool schema ──────────────────────────────────────────────────────
 const rewriteBlockIdsSchema = {
     type: "array",
@@ -233,7 +233,7 @@ export function buildCompressionArchiveSearchTool(deps) {
                     maxResults: limit,
                     maxBytes: 64 * 1024,
                     snippetMaxChars: 600,
-                });
+                }, deps.getState(context.sessionID)?.blockRegistry.values());
                 const items = results.items.map(item => {
                     const snippet = item.snippet ? `${item.snippet.before}${item.snippet.match}${item.snippet.after}` : "";
                     return { blockId: item.blockId, topic: item.label ?? "untitled", score: item.score, estimatedTokens: item.estimatedTokens, snippet };
@@ -649,8 +649,8 @@ async function executeCompressionTransaction(deps, context, messages, rawEntries
         const plan = applied.plans[index];
         const block = applied.state.blockRegistry.get(blockId);
         try {
-            const sourceEntries = await collectRawSourceEntries(deps.contentStore, rawEntries, plan.effectiveMessageIds, plan.consumedBlockIds, state, context.sessionID);
-            const source = await archiveCompressionSource(deps.contentStore, context.sessionID, blockId, block.topic, plan.effectiveMessageIds, sourceEntries);
+            const { entries: sourceEntries, holders } = await collectRawSourceEntries(deps.contentStore, rawEntries, plan.effectiveMessageIds, plan.consumedBlockIds, state, context.sessionID);
+            const source = await archiveCompressionSource(deps.contentStore, context.sessionID, blockId, block.topic, plan.effectiveMessageIds, sourceEntries, holders);
             if (source.created)
                 createdArchiveIds.push(source.record.id);
             await loadCompressionSource(deps.contentStore, source.record.id, context.sessionID, blockId, plan.effectiveMessageIds);
@@ -775,20 +775,23 @@ async function executeCompressionTransaction(deps, context, messages, rawEntries
 }
 async function collectRawSourceEntries(store, rawEntries, sourceIds, consumedBlockIds, state, sessionId) {
     const byId = new Map(rawEntries.map(entry => [entry.info.id, entry]));
+    const holders = new Map();
     for (const childId of consumedBlockIds) {
         const child = state.blockRegistry.get(childId);
         if (!child?.durableSourceRef)
             throw new Error(`stored source for ${childId} is unavailable`);
         const expectedIds = child.effectiveMessageIds ?? child.sourceMessageIds;
-        const archived = await loadCompressionSource(store, child.durableSourceRef, sessionId, childId, expectedIds);
-        for (const entry of archived)
+        const archived = await loadCompressionSourceWithHolders(store, child.durableSourceRef, sessionId, childId, expectedIds);
+        for (const entry of archived.entries)
             byId.set(entry.info.id, entry);
+        for (const [id, holder] of archived.holders)
+            holders.set(id, holder);
     }
     const missing = sourceIds.filter(id => !byId.has(id));
     if (missing.length > 0) {
         throw new Error(`exact source archive is incomplete; missing message(s): ${missing.join(", ")}`);
     }
-    return sourceIds.map(id => byId.get(id));
+    return { entries: sourceIds.map(id => byId.get(id)), holders };
 }
 async function rollbackArchives(store, archived, logger) {
     for (const contentId of archived) {

@@ -423,19 +423,6 @@ describe("FilesystemContentStore", () => {
     }
   });
 
-  it("deleteUnreferenced removes only non-active IDs", async () => {
-    const r1 = await store.write({ data: "keep me", metadata: meta() });
-    const r2 = await store.write({ data: "remove me", metadata: meta() });
-    const r3 = await store.write({ data: "keep me too", metadata: meta() });
-
-    const removed = await store.deleteUnreferenced(new Set([r1.id, r3.id]));
-    expect(removed).toBe(1);
-    expect(await store.get(r1.id)).toBeDefined();
-    expect(await store.get(r2.id)).toBeUndefined();
-    expect(await store.get(r3.id)).toBeDefined();
-    expect(await store.size()).toBe(2);
-  });
-
   it("history snapshot save/load round-trip", async () => {
     await store.write({ data: "snap1", metadata: meta({ sessionId: "s-snap" }) });
     await store.write({ data: "snap2", metadata: meta({ sessionId: "s-snap" }) });

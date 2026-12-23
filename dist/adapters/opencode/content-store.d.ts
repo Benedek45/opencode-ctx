@@ -76,6 +76,7 @@ export declare class FilesystemContentStore implements ContentStore {
     private indexFileStamp;
     private readDiskIndex;
     private acquireIndexLock;
+    private acquireLock;
     private saveIndex;
     private rebuildIndex;
     /** Force a full rescan from blob files. Useful after external changes. */
@@ -102,6 +103,7 @@ export declare class FilesystemContentStore implements ContentStore {
     get(id: string): Promise<ContentRecord | undefined>;
     /** Ids without a blob file. Stats only: no index, write queue or repair. */
     missingBlobs(ids: readonly string[]): Promise<string[]>;
+    ensureIndexed(ids: readonly string[]): Promise<number>;
     private getExclusive;
     delete(id: string): Promise<boolean>;
     private deleteExclusive;
@@ -111,11 +113,24 @@ export declare class FilesystemContentStore implements ContentStore {
     private clearExclusive;
     size(): Promise<number>;
     private readBlob;
+    /** Restore index entries for every intact blob that lost its own. */
+    adoptUnindexed(): Promise<number>;
+    /** Index metadata only: loads no blobs. */
+    indexed(filter: Partial<ContentMetadata>): Promise<Array<{
+        id: string;
+        sessionId: string;
+        createdAt: number;
+    }>>;
     /**
-     * Remove all records whose id is NOT in the active set.
-     * Returns the number of records removed.
+     * Swap a blob for a smaller encoding of the same logical content, keeping its
+     * ID. Only for encodings whose readers verify a digest of that content. Synced
+     * before the rename: a power loss must leave the old or the new file, complete.
+     * Returns false when the stored data is no longer `expected`.
      */
-    deleteUnreferenced(activeIds: Set<string>): Promise<number>;
+    reencode(id: string, expected: string, data: string): Promise<boolean>;
+    publishIndex(): Promise<void>;
+    /** Advisory lock for one maintenance job on this storage root, across processes. */
+    lockMaintenance(name: string, waitMs: number): Promise<() => Promise<void>>;
     /**
      * One migration per root. Blob-first deletion intentionally leaves the index
      * as the crash-recovery journal until the final publication. Each short batch

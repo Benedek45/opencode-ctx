@@ -71,6 +71,7 @@ import { SessionCache } from "./session-cache.js";
 import { SessionOwners } from "./session-owners.js";
 import { sharedControlService } from "./control-service.js";
 import { archiveCompressionSummary, loadCompressionSource, loadCompressionSummary, redactInactiveArchiveRetrievals, searchCompressionSummaries, } from "./compression-archive.js";
+import { compactSourceArchives } from "./archive-compaction.js";
 import { createHandoffHostReader } from "./handoff-host.js";
 import { decodeBundle, encodeBundle } from "./portable-context.js";
 import { parseHandoffArguments, readBundleFile, writeBundleFile } from "./portable-context-io.js";
@@ -182,7 +183,11 @@ export async function CtxPlugin(_input, options) {
     const cleanupTimer = setTimeout(() => {
         void contentStore.purgeLegacyArchives()
             .then(report => logger.info(`ctx: legacy archive cleanup ${JSON.stringify(report)}`))
-            .catch(error => logger.warn("ctx: legacy archive cleanup failed; will retry on next startup", error));
+            .catch(error => logger.warn("ctx: legacy archive cleanup failed; will retry on next startup", error))
+            .then(() => contentStoreEnabled ? compactSourceArchives(services.storageRoot) : undefined)
+            .then(report => { if (report)
+            logger.info(`ctx: archive compaction ${JSON.stringify(report)}`); })
+            .catch(error => logger.warn("ctx: archive compaction did not finish; will retry on next startup", error));
     }, 100);
     cleanupTimer.unref?.();
     const configuredRoutingMode = pluginOptions.routing?.mode;
@@ -913,8 +918,9 @@ export async function CtxPlugin(_input, options) {
     /** Tell the monitor how many archives of active blocks are gone. Never throws. */
     async function checkArchives(data) {
         try {
+            // Every block, not only active ones: an active block's archive points to
+            // the archives of older blocks for messages they already store.
             const refs = [...data.state.blockRegistry.values()]
-                .filter(block => block.active ?? !block.consumed)
                 .flatMap(block => [block.durableSourceRef, block.durableSummaryRef])
                 .filter((ref) => typeof ref === "string");
             monitor?.archives(data.state.sessionId, refs.length, (await contentStore.missingBlobs(refs)).length);
@@ -1385,7 +1391,7 @@ export async function CtxPlugin(_input, options) {
                 return { items: [], totalMatches: 0 };
             if (!query.sessionId)
                 return { items: [], totalMatches: 0 };
-            const results = await searchCompressionSummaries(contentStore, query.sessionId, query.text, { maxResults: query.limit ?? 20, maxBytes: 64_000, snippetMaxChars: 600 });
+            const results = await searchCompressionSummaries(contentStore, query.sessionId, query.text, { maxResults: query.limit ?? 20, maxBytes: 64_000, snippetMaxChars: 600 }, sessions.get(query.sessionId)?.state.blockRegistry.values());
             return {
                 totalMatches: results.totalMatches,
                 truncated: results.truncatedBytes || results.truncatedResults,

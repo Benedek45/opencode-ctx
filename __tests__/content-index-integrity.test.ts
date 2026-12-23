@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { FilesystemContentStore } from "../adapters/opencode/content-store.js";
 import { deriveContentId } from "../services/contentStore.js";
 import type { ContentRecord } from "../services/contentStore.js";
-import { archiveCompressionSource, archiveCompressionSummary } from "../adapters/opencode/compression-archive.js";
+import { archiveCompressionSource, archiveCompressionSummary, searchCompressionSummaries } from "../adapters/opencode/compression-archive.js";
+import type { BlockMetadata } from "../types/state.js";
 import type { HostMessageEntry } from "../adapters/opencode/host-types.js";
 
 const dirs: string[] = [];
@@ -176,6 +177,63 @@ describe("content index integrity", () => {
     await store.write({ id: "committed", data: "x", metadata });
     expect(Object.keys((await index(path)).records)).toEqual(["committed"]);
     expect(await store.get(pending.id)).toBeUndefined();
+  });
+
+  it("keeps a record whose marker was still present when the index was first loaded", async () => {
+    const path = await directory();
+    const other = record("other-process");
+    const marker = join(path, "content-blobs", "other-process.pending");
+    await blob(path, other);
+    await writeFile(marker, "1");
+    await writeFile(join(path, "content-index.json"), JSON.stringify({ version: 1, records: {
+      [other.id]: { id: other.id, ...other.metadata, createdAt: other.createdAt, byteSize: other.byteSize },
+    } }));
+    const store = new FilesystemContentStore(path);
+    expect(await store.size()).toBe(0);
+    // The other process finishes: the index file itself does not change again.
+    await rm(marker);
+    await store.write({ id: "own", data: "x", metadata });
+    expect(Object.keys((await index(path)).records).sort()).toEqual(["other-process", "own"]);
+    expect(await store.size()).toBe(2);
+  });
+
+  it("restores missing entries with one publication and skips unusable blobs", async () => {
+    const path = await directory();
+    await blob(path, record("first"));
+    await blob(path, record("second"));
+    await blob(path, record("unfinished"));
+    await writeFile(join(path, "content-blobs", "unfinished.pending"), "1");
+    await writeFile(join(path, "content-blobs", "damaged.json"), "{ truncated");
+    const store = new FilesystemContentStore(path);
+    const internals = store as unknown as { saveIndex: (...args: any[]) => Promise<void> };
+    const save = internals.saveIndex.bind(store);
+    let saves = 0;
+    internals.saveIndex = async (...args) => { saves++; return save(...args); };
+    const ids = ["damaged", "first", "absent", "second", "unfinished", "first"];
+    expect(await store.ensureIndexed(ids)).toBe(2);
+    expect(saves).toBe(1);
+    expect(Object.keys((await index(path)).records).sort()).toEqual(["first", "second"]);
+    expect(await store.ensureIndexed(ids)).toBe(0);
+    expect(saves).toBe(1);
+  });
+
+  it("finds summaries whose index entry was lost, even if the repair cannot be published", async () => {
+    for (const failing of [false, true]) {
+      const path = await directory();
+      const text = "the needle summary";
+      const summary = await archiveCompressionSummary(new FilesystemContentStore(path), "session", "b1", "topic", text);
+      // A second root has its own index cache, like a new process.
+      const lost = await directory();
+      await blob(lost, summary.record);
+      const store = new FilesystemContentStore(lost);
+      const limits = { maxResults: 10, maxBytes: 10_000 };
+      expect((await searchCompressionSummaries(store, "session", "needle", limits)).items).toEqual([]);
+      if (failing) (store as unknown as { saveIndex: () => Promise<void> }).saveIndex = async () => { throw new Error("injected"); };
+      const blocks = [{ blockId: "b1", durableSummaryRef: summary.record.id } as BlockMetadata];
+      const found = await searchCompressionSummaries(store, "session", "needle", limits, blocks);
+      expect(found.items.map(item => item.blockId)).toEqual(["b1"]);
+      expect(Object.keys((await index(lost)).records)).toEqual(failing ? [] : [summary.record.id]);
+    }
   });
 
   it("preserves both real-process publications after both processes warm the same index", async () => {
