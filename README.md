@@ -108,7 +108,7 @@ opencode plugin add github:Benedek45/opencode-ctx
 To pin a release, add the tag:
 
 ```sh
-opencode plugin add github:Benedek45/opencode-ctx#v1.0.7
+opencode plugin add github:Benedek45/opencode-ctx#v1.0.8
 ```
 
 The compiled plugin is committed in `dist/`, so no build step runs during install.
@@ -549,7 +549,7 @@ reports a possible bug when they disagree repeatedly. It looks for:
 - a provider cache that is not reused, or pruning that keeps breaking it
 - size estimates far from the real request size, or text it does not count
 - removed text that is still being sent
-- repeated emergency cuts, and archives of active blocks that are missing
+- repeated emergency cuts, and archives of compressed messages that are missing
 - requests delayed by more than 5 seconds, and requests sent without context management
 - state or archives that could not be saved
 
@@ -668,6 +668,13 @@ Compressed context is projected in three tiers (`config.contextTiers`):
 - **COLD** — demoted blocks replaced by a stable newest-first catalog bounded by
   `catalogMaxTokens` (default `"1%"`). Only whole catalog entries are added; the
   catalog never truncates a line mid-entry.
+
+Each message is archived once per session. The source archive of a block that covers
+older blocks stores only new messages and points to the older archives for the rest;
+its digest covers the complete content, and every restore checks it. Archives from
+1.0.7 and earlier are converted once in the background after the first start
+(completion report: `source-archive-compaction-v1.json`). Block IDs and restored
+content stay the same, but versions before 1.0.8 cannot read converted archives.
 
 Every block writes **two immutable, content-addressed archives** before its refs
 are published: an exact `compression-source-v1` (the full host entries) and a
